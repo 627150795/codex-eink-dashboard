@@ -167,7 +167,11 @@ def read_quota_fallback(session_root: str | Path, max_files: int = 40) -> QuotaS
                 row = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(row, dict):
+                continue
             payload = row.get("payload") or {}
+            if not isinstance(payload, dict):
+                continue
             limits = payload.get("rate_limits") or row.get("rate_limits")
             if row.get("type") == "event_msg" and payload.get("type") == "token_count" and isinstance(limits, dict):
                 parsed = parse_rate_limits(limits)

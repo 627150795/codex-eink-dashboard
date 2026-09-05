@@ -138,6 +138,8 @@ class RuntimeState:
     unread_ids: set[str] = dataclasses.field(default_factory=set)
     unread_success_at: float = 0.0
     unread_read_ok: bool = False
+    activity: dict[str, float] | None = None
+    activity_success_at: float = 0.0
 
     def accept_quota(self, quota: QuotaState | None) -> None:
         self.quota_read_ok = quota is not None
@@ -165,8 +167,12 @@ def collect_view(
     titles = title_cache.collect(changed_sources=changed_sources)
     projects = project_cache.collect(titles, changed_paths=changed_rollouts)
     now = time.time()
-    live_activity = load_recent_thread_activity(codex_home / "logs_2.sqlite", now=now)
-    projects = reconcile_live_activity(projects, live_activity, now=now)
+    activity_path = codex_home / "logs_2.sqlite"
+    live_activity = load_recent_thread_activity(activity_path, now=now)
+    if live_activity is not None:
+        state.activity = live_activity
+        state.activity_success_at = now
+    projects = reconcile_live_activity(projects, state.activity, now=now)
     try:
         state.unread_ids = load_unread_thread_ids(codex_home / ".codex-global-state.json", strict=True)
         state.unread_success_at = now
@@ -189,6 +195,8 @@ def collect_view(
         # Historical values have no verified live timestamp; retain them visibly offline.
         quota_fresh = state.quota_success_at > 0 and now - state.quota_success_at <= 2 * _QUOTA_POLL_SECONDS + 15
     task_success_at = min(project_cache.last_success_at or 0.0, state.unread_success_at)
+    if activity_path.exists() or state.activity is not None:
+        task_success_at = min(task_success_at, state.activity_success_at)
     poll_seconds = config.active_poll_seconds if any(item.status.value in {"active", "waiting"} for item in projects) else config.idle_poll_seconds
     view = reduce_dashboard(projects, quota, now=now, last_success_at=task_success_at, poll_seconds=poll_seconds)
     tasks_fresh = view.fresh and task_success_at > 0
@@ -354,11 +362,16 @@ async def _run_monitor(config: AppConfig, preview: Path, watcher: CodexEventWatc
         while True:
             # Quota deadlines are independent of file events and device failures.
             if quota_task is not None and quota_task.done():
-                quota, fallback = quota_task.result()
+                completed_quota = quota_task
+                quota_task = None
+                try:
+                    quota, fallback = completed_quota.result()
+                except Exception as exc:
+                    print(f"quota worker failed: {exc}", file=sys.stderr, flush=True)
+                    quota, fallback = None, None
                 state.accept_quota(quota)
                 if quota is None and fallback is not None:
                     state.quota = fallback
-                quota_task = None
                 next_quota_poll_at = time.monotonic() + _QUOTA_POLL_SECONDS
             if config.account_mode != "api" and quota_task is None and time.monotonic() >= next_quota_poll_at:
                 quota_task = asyncio.create_task(query_quota())
@@ -409,6 +422,6 @@ async def _run_monitor(config: AppConfig, preview: Path, watcher: CodexEventWatc
             quota_task.cancel()
             try:
                 await quota_task
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, Exception):
                 pass
         await transport.close()
