@@ -69,7 +69,7 @@ def load_session_titles(path: str | Path) -> dict[str, str]:
     return {session_id: value[1] for session_id, value in latest.items()}
 
 
-def load_state_titles(path: str | Path) -> dict[str, str]:
+def load_state_titles(path: str | Path, *, strict: bool = False) -> dict[str, str]:
     path = Path(path)
     if not path.exists():
         return {}
@@ -84,6 +84,8 @@ def load_state_titles(path: str | Path) -> dict[str, str]:
         finally:
             connection.close()
     except sqlite3.Error:
+        if strict:
+            raise
         return {}
     return {str(session_id): _clean_text(title) for session_id, title in rows if _clean_text(title)}
 
@@ -164,8 +166,11 @@ class TitleSnapshotCache:
 
         if full_reconcile:
             self._session_titles = load_session_titles(self.codex_home / "session_index.jsonl")
-            self._state_titles = load_state_titles(state_path)
-            self._state_cursor_ms = _state_title_cursor(state_path)
+            try:
+                self._state_titles = load_state_titles(state_path, strict=True)
+                self._state_cursor_ms = _state_title_cursor(state_path)
+            except (OSError, sqlite3.Error):
+                pass  # Keep the last known titles while the database is unavailable.
             self._initialized = True
             self._last_reconcile_at = now
         else:
@@ -174,8 +179,11 @@ class TitleSnapshotCache:
             if "state_db" in sources:
                 result = _load_state_title_updates(state_path, self._state_cursor_ms)
                 if result is None:
-                    self._state_titles = load_state_titles(state_path)
-                    self._state_cursor_ms = _state_title_cursor(state_path)
+                    try:
+                        self._state_titles = load_state_titles(state_path, strict=True)
+                        self._state_cursor_ms = _state_title_cursor(state_path)
+                    except (OSError, sqlite3.Error):
+                        pass
                 else:
                     updates, self._state_cursor_ms = result
                     for session_id, title in updates.items():
@@ -189,10 +197,16 @@ class TitleSnapshotCache:
         return titles
 
 
-def load_unread_thread_ids(path: str | Path) -> set[str]:
+def load_unread_thread_ids(path: str | Path, *, strict: bool = False) -> set[str]:
     try:
         payload = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError):
+        if strict:
+            raise
+        return set()
+    if not isinstance(payload, dict):
+        if strict:
+            raise ValueError("Unread state must be a JSON object")
         return set()
     state = payload.get("electron-persisted-atom-state")
     if not isinstance(state, dict):
@@ -279,7 +293,7 @@ def reconcile_live_activity(
     return output
 
 
-def _bounded_rollout_rows(path: Path, chunk_size: int = 1024 * 1024, max_tail_bytes: int = 64 * 1024 * 1024) -> list[dict]:
+def _bounded_rollout_rows(path: Path, chunk_size: int = 1024 * 1024, max_tail_bytes: int = 64 * 1024 * 1024, *, strict: bool = False) -> list[dict]:
     """Read session metadata plus enough tail to contain the newest task start."""
     try:
         size = path.stat().st_size
@@ -296,22 +310,23 @@ def _bounded_rollout_rows(path: Path, chunk_size: int = 1024 * 1024, max_tail_by
                     position -= take
                     handle.seek(position)
                     collected = handle.read(take) + collected
-                    if b'"task_started"' in collected:
+                    start_marker = collected.rfind(b'"task_started"')
+                    if start_marker >= 0 and collected.rfind(b"\n", 0, start_marker) >= 0:
                         break
-                data = head + b"\n" + collected
+                # Only remove the physical head/tail overlap, never distinct events.
+                data = collected if position == 0 else head + b"\n" + collected[max(0, len(head) - position):]
     except OSError:
+        if strict:
+            raise
         return []
     rows = []
-    seen = set()
     for raw_line in data.decode("utf-8", errors="replace").splitlines():
         try:
             row = json.loads(raw_line)
         except json.JSONDecodeError:
             continue
-        marker = (row.get("timestamp"), row.get("type"), str(row.get("payload", {}).get("id") or row.get("payload", {}).get("turn_id") or ""))
-        if marker in seen:
+        if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
             continue
-        seen.add(marker)
         rows.append(row)
     return rows
 
@@ -385,10 +400,12 @@ def _custom_plan_progress(payload: dict, turn_id: str) -> tuple[int, int] | None
     return None
 
 
-def parse_rollout(path: str | Path, titles: dict[str, str]) -> ProjectState | None:
+def parse_rollout(path: str | Path, titles: dict[str, str], *, strict: bool = False) -> ProjectState | None:
     path = Path(path)
-    rows = _bounded_rollout_rows(path)
+    rows = _bounded_rollout_rows(path, strict=strict)
     if not rows:
+        if strict:
+            raise ValueError(f"No readable rollout records: {path}")
         return None
 
     meta = next((row.get("payload", {}) for row in rows if row.get("type") == "session_meta"), {})
@@ -484,11 +501,21 @@ def parse_rollout(path: str | Path, titles: dict[str, str]) -> ProjectState | No
     )
 
 
-def discover_rollouts(root: str | Path, max_files: int = 120) -> list[Path]:
+def discover_rollouts(root: str | Path, max_files: int = 120, *, strict: bool = False) -> list[Path]:
     root = Path(root)
-    if not root.exists():
+    if not strict and not root.exists():
         return []
-    files = list(root.rglob("rollout-*.jsonl"))
+
+    def onerror(error):
+        if strict:
+            raise error
+
+    files = [
+        Path(folder) / name
+        for folder, _, names in os.walk(root, onerror=onerror)
+        for name in names
+        if os.path.normcase(name).startswith("rollout-") and os.path.normcase(name).endswith(".jsonl")
+    ]
     files.sort(key=lambda item: item.stat().st_mtime, reverse=True)
     return files[:max_files]
 
@@ -527,18 +554,12 @@ class SessionSnapshotCache:
         self._entries: dict[str, _RolloutCacheEntry] = {}
         self._initialized = False
         self._last_reconcile_at = 0.0
+        self.last_success_at: float | None = None
+        self.read_ok = False
 
     @staticmethod
     def _key(path: str | Path) -> str:
         return os.path.normcase(os.path.abspath(path))
-
-    @staticmethod
-    def _fingerprint(path: Path) -> tuple[int, int] | None:
-        try:
-            stat = path.stat()
-        except OSError:
-            return None
-        return stat.st_mtime_ns, stat.st_size
 
     @staticmethod
     def _is_rollout(path: Path) -> bool:
@@ -555,27 +576,48 @@ class SessionSnapshotCache:
         reconcile_due = self._initialized and now - self._last_reconcile_at >= self.reconcile_seconds
         full_reconcile = not self._initialized or force_reconcile or changed_paths is None or reconcile_due
 
-        if full_reconcile:
-            targets = discover_rollouts(self.root, max_files=self.max_files)
-            live_keys = {self._key(path) for path in targets}
-            for key in tuple(self._entries):
-                if key not in live_keys:
-                    del self._entries[key]
-            self._initialized = True
-            self._last_reconcile_at = now
-        else:
-            targets = [Path(path) for path in changed_paths if self._is_rollout(Path(path))]
+        self.read_ok = True
+        try:
+            with os.scandir(self.root) as directory:
+                next(directory, None)
+            if full_reconcile:
+                targets = discover_rollouts(self.root, max_files=self.max_files, strict=True)
+                live_keys = {self._key(path) for path in targets}
+                self._entries = {key: entry for key, entry in self._entries.items() if key in live_keys}
+                self._initialized = True
+                self._last_reconcile_at = now
+            else:
+                targets = list(dict.fromkeys(
+                    [Path(key) for key in self._entries]
+                    + [Path(path) for path in changed_paths if self._is_rollout(Path(path))]
+                ))
+        except OSError:
+            self.read_ok = False
+            targets = []
 
         for path in targets:
             key = self._key(path)
-            fingerprint = self._fingerprint(path)
-            if fingerprint is None:
+            try:
+                stat = path.stat()
+                fingerprint = stat.st_mtime_ns, stat.st_size
+            except FileNotFoundError:
                 self._entries.pop(key, None)
+                continue
+            except OSError:
+                self.read_ok = False
                 continue
             cached = self._entries.get(key)
             if cached is not None and cached.fingerprint == fingerprint:
                 continue
-            self._entries[key] = _RolloutCacheEntry(fingerprint, parse_rollout(path, titles))
+            try:
+                project = parse_rollout(path, titles, strict=True)
+            except (OSError, ValueError):
+                self.read_ok = False
+                continue
+            self._entries[key] = _RolloutCacheEntry(fingerprint, project)
+
+        if self.read_ok:
+            self.last_success_at = time.time()
 
         if len(self._entries) > self.max_files:
             newest = sorted(

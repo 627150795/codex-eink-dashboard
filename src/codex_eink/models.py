@@ -79,4 +79,7 @@ class DashboardView:
     quota: QuotaState = field(default_factory=QuotaState)
     synced_at: float = 0.0
     fresh: bool = True
+    tasks_fresh: bool = True
+    quota_fresh: bool = True
+    quota_synced_at: float = 0.0
     battery_voltage: float | None = None

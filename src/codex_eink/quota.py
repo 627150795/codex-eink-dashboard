@@ -75,7 +75,7 @@ def find_codex_executable() -> str:
     raise FileNotFoundError("Codex CLI was not found")
 
 
-def read_live_quota(timeout: float = 10.0, executable: str | None = None) -> QuotaState:
+def read_live_quota(timeout: float = 10.0, executable: str | None = None, *, cancel_event: threading.Event | None = None) -> QuotaState:
     process = subprocess.Popen(
         [executable or find_codex_executable(), "app-server", "--listen", "stdio://"],
         stdin=subprocess.PIPE,
@@ -97,7 +97,8 @@ def read_live_quota(timeout: float = 10.0, executable: str | None = None) -> Quo
             except json.JSONDecodeError:
                 continue
 
-    threading.Thread(target=reader, daemon=True).start()
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
 
     def send(message: dict) -> None:
         assert process.stdin is not None
@@ -105,13 +106,21 @@ def read_live_quota(timeout: float = 10.0, executable: str | None = None) -> Quo
         process.stdin.flush()
 
     deadline = time.monotonic() + timeout
+
+    def receive() -> dict:
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("quota query cancelled")
+            try:
+                return messages.get(timeout=min(0.1, max(0.001, deadline - time.monotonic())))
+            except queue.Empty:
+                continue
+        raise TimeoutError("Codex app-server request timed out")
+
     try:
         send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "codex-eink", "version": "0.1.0"}, "capabilities": {"experimentalApi": True, "requestAttestation": False}}})
         while time.monotonic() < deadline:
-            try:
-                message = messages.get(timeout=max(0.05, deadline - time.monotonic()))
-            except queue.Empty as exc:
-                raise TimeoutError("Codex app-server initialize timed out") from exc
+            message = receive()
             if message.get("id") == 1:
                 if message.get("error"):
                     raise RuntimeError(str(message["error"]))
@@ -119,10 +128,7 @@ def read_live_quota(timeout: float = 10.0, executable: str | None = None) -> Quo
         send({"jsonrpc": "2.0", "method": "initialized"})
         send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"})
         while time.monotonic() < deadline:
-            try:
-                message = messages.get(timeout=max(0.05, deadline - time.monotonic()))
-            except queue.Empty as exc:
-                raise TimeoutError("Codex rate-limit request timed out") from exc
+            message = receive()
             if message.get("id") == 2:
                 if message.get("error"):
                     api_quota = quota_from_rate_limit_error(message["error"])
@@ -132,11 +138,18 @@ def read_live_quota(timeout: float = 10.0, executable: str | None = None) -> Quo
                 return parse_rate_limits(message.get("result"))
         raise TimeoutError("Codex rate-limit request timed out")
     finally:
-        process.terminate()
+        if process.poll() is None:
+            process.terminate()
         try:
             process.wait(timeout=2)
         except subprocess.TimeoutExpired:
             process.kill()
+            process.wait(timeout=2)
+        reader_thread.join(timeout=1)
+        if process.stdin is not None:
+            process.stdin.close()
+        if process.stdout is not None:
+            process.stdout.close()
 
 
 def read_quota_fallback(session_root: str | Path, max_files: int = 40) -> QuotaState:

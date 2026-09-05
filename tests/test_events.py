@@ -1,5 +1,6 @@
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from codex_eink.events import CodexEventWatcher
 
@@ -59,6 +60,43 @@ class CodexEventWatcherTests(unittest.TestCase):
         self.watcher.wait_until_quiet(0)
         self.assertFalse(self.watcher.wait(0))
         self.watcher.signal()
+        self.assertTrue(self.watcher.wait(0))
+
+    def test_continuous_signals_cannot_extend_wait_past_deadline(self):
+        clock = [100.0]
+        watcher = CodexEventWatcher(self.root, clock=lambda: clock[0])
+        watcher.signal()
+
+        def signal_during_wait(timeout):
+            clock[0] += min(timeout, 0.25)
+            watcher.signal()
+            return True
+
+        with patch.object(watcher._event, "wait", side_effect=signal_during_wait):
+            watcher.wait_until_quiet(1.0, max_wait_seconds=2.0)
+
+        self.assertEqual(clock[0], 102.0)
+        self.assertEqual(watcher.consume_changes().revision, 9)
+
+    def test_stop_interrupts_debounce_even_without_observer(self):
+        self.watcher.signal()
+        with patch.object(self.watcher._event, "wait", side_effect=lambda _: self.watcher.stop()) as wait:
+            self.watcher.wait_until_quiet(60)
+        self.assertEqual(wait.call_count, 1)
+        self.assertTrue(self.watcher.wait(0))
+
+    def test_wake_does_not_change_sources_or_revision(self):
+        self.watcher.wake()
+        self.assertTrue(self.watcher.wait(0))
+        changes = self.watcher.consume_changes()
+        self.assertEqual(changes.sources, frozenset())
+        self.assertEqual(changes.revision, 0)
+
+    def test_signal_between_debounce_and_consume_remains_available(self):
+        self.watcher.signal(self.root / "state_5.sqlite")
+        self.watcher.wait_until_quiet(0)
+        self.watcher.signal(self.root / "session_index.jsonl")
+        self.assertEqual(self.watcher.consume_changes().sources, frozenset({"state_db", "session_index"}))
         self.assertTrue(self.watcher.wait(0))
 
 if __name__ == "__main__":

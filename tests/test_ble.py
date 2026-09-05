@@ -4,6 +4,8 @@ import types
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from bleak.exc import BleakError
+
 from codex_eink.ble import BleTransport, DeviceStatus
 
 
@@ -119,10 +121,10 @@ class BleTests(unittest.IsolatedAsyncioTestCase):
                 self.device = connected_device
                 self.devices.append(connected_device)
 
-            async def __aenter__(self):
-                return self
+            async def connect(self):
+                return None
 
-            async def __aexit__(self, *_args):
+            async def disconnect(self):
                 self.exited.append(self.device)
 
         callback_attempts = 0
@@ -131,7 +133,7 @@ class BleTests(unittest.IsolatedAsyncioTestCase):
             nonlocal callback_attempts
             callback_attempts += 1
             if callback_attempts == 1:
-                raise RuntimeError("temporary GATT failure")
+                raise BleakError("temporary GATT failure")
             return client.device
 
         with self._fake_bleak(scanner, FakeBleakClient), patch("codex_eink.ble.asyncio.sleep", new=AsyncMock()):
@@ -150,6 +152,47 @@ class BleTests(unittest.IsolatedAsyncioTestCase):
             await transport.with_client(AsyncMock(), retries=2)
 
         transport._find_device.assert_awaited_once()
+
+    async def test_callback_errors_are_not_retried_in_either_connection_mode(self):
+        for keepalive in (0, None):
+            for error in (ValueError("invalid frame"), PermissionError("denied"), RuntimeError("bug")):
+                with self.subTest(keepalive=keepalive, error=type(error)):
+                    client = AsyncMock()
+                    client.is_connected = True
+                    transport = BleTransport(keepalive_seconds=keepalive)
+                    transport._find_device = AsyncMock(return_value=object())
+                    callback = AsyncMock(side_effect=error)
+                    with self._fake_bleak(Mock(), Mock(return_value=client)), self.assertRaises(type(error)):
+                        await transport.with_client(callback, retries=2)
+                    callback.assert_awaited_once()
+                    await transport.close()
+
+    async def test_disconnect_failure_does_not_repeat_completed_callback(self):
+        client = AsyncMock()
+        client.disconnect.side_effect = BleakError("disconnected during teardown")
+        transport = BleTransport()
+        transport._find_device = AsyncMock(return_value=object())
+        callback = AsyncMock(return_value="uploaded")
+        with self._fake_bleak(Mock(), Mock(return_value=client)):
+            self.assertEqual(await transport.with_client(callback, retries=2), "uploaded")
+        callback.assert_awaited_once()
+
+    async def test_disconnect_failure_does_not_mask_callback_validation_error(self):
+        client = AsyncMock()
+        client.disconnect.side_effect = BleakError("teardown failed")
+        transport = BleTransport()
+        transport._find_device = AsyncMock(return_value=object())
+        callback = AsyncMock(side_effect=ValueError("invalid frame"))
+        with self._fake_bleak(Mock(), Mock(return_value=client)), self.assertRaisesRegex(ValueError, "invalid frame"):
+            await transport.with_client(callback, retries=2)
+        callback.assert_awaited_once()
+
+    async def test_small_mtu_is_a_validation_error_without_writes(self):
+        client = FakeClient(status_packet())
+        client.mtu_size = 23
+        with self.assertRaisesRegex(ValueError, "MTU"):
+            await BleTransport().upload_with_client(client, [b"packet"], expected_resolution=(296, 128))
+        self.assertEqual(client.writes, [])
 
     async def test_keepalive_reuses_connection_until_transport_is_closed(self):
         device = types.SimpleNamespace(address="AA:BB", name="SKD-CLOCK")
@@ -190,6 +233,21 @@ class BleTests(unittest.IsolatedAsyncioTestCase):
             await transport.close()
 
         self.assertEqual(LeaseClient.instances[0].disconnect_count, 1)
+
+    async def test_failed_or_cancelled_connect_cleans_up_partial_client(self):
+        for error in (BleakError("connect failed"), asyncio.CancelledError()):
+            with self.subTest(error=type(error)):
+                client = AsyncMock()
+                client.is_connected = False
+                client.connect.side_effect = error
+                transport = BleTransport(keepalive_seconds=None)
+                transport._find_device = AsyncMock(return_value=object())
+                callback = AsyncMock()
+                with self._fake_bleak(Mock(), Mock(return_value=client)), self.assertRaises(type(error)):
+                    await transport.with_client(callback, retries=0)
+                client.disconnect.assert_awaited_once()
+                callback.assert_not_awaited()
+                self.assertIsNone(transport._client)
 
     async def test_keepalive_disconnects_automatically_after_idle_timeout(self):
         device = types.SimpleNamespace(address="AA:BB", name="SKD-CLOCK")
@@ -250,7 +308,7 @@ class BleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNot(replacement, client)
             await transport.close()
 
-        self.assertEqual(client.disconnect_count, 0)
+        self.assertEqual(client.disconnect_count, 1)
         self.assertEqual(replacement.disconnect_count, 1)
         self.assertIsNone(transport.connected_client)
 

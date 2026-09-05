@@ -87,8 +87,7 @@ class BleTransport:
         if client is None:
             return
         try:
-            if bool(getattr(client, "is_connected", True)):
-                await client.disconnect()
+            await client.disconnect()
         except Exception:
             pass
 
@@ -113,7 +112,7 @@ class BleTransport:
         await self._cancel_disconnect_timer()
         await self._disconnect(clear_device=True)
 
-    async def _read_status(self, client) -> DeviceStatus:
+    async def read_status(self, client) -> DeviceStatus:
         loop = asyncio.get_running_loop()
         future = loop.create_future()
 
@@ -136,7 +135,7 @@ class BleTransport:
     def _check_mtu(self, client) -> None:
         mtu_size = getattr(client, "mtu_size", None)
         if isinstance(mtu_size, int) and mtu_size > 0 and mtu_size < 132:
-            raise RuntimeError(f"negotiated BLE MTU {mtu_size} cannot carry a 129-byte frame")
+            raise ValueError(f"negotiated BLE MTU {mtu_size} cannot carry a 129-byte frame")
 
     async def write_packets(self, client, packets: Iterable[bytes], *, expected_resolution: tuple[int, int], status: DeviceStatus) -> None:
         if status.resolution != tuple(expected_resolution):
@@ -148,7 +147,7 @@ class BleTransport:
             await client.write_gatt_char(WRITE_UUID, bytes(packet), response=True)
 
     async def upload_with_client(self, client, packets: Iterable[bytes], *, expected_resolution: tuple[int, int]) -> DeviceStatus:
-        status = await self._read_status(client)
+        status = await self.read_status(client)
         await self.write_packets(client, packets, expected_resolution=expected_resolution, status=status)
         return status
 
@@ -175,6 +174,7 @@ class BleTransport:
         """Open one BLE connection, run callback(client), retry transient transport failures."""
         try:
             from bleak import BleakClient
+            from bleak.exc import BleakError
         except ImportError as exc:
             raise RuntimeError("Bleak is not installed; run install.ps1 first") from exc
 
@@ -183,11 +183,21 @@ class BleTransport:
             last_error: Exception | None = None
             for attempt in range(retries + 1):
                 try:
-                    async with BleakClient(device) as client:
+                    client = BleakClient(device)
+                    try:
+                        await client.connect()
                         return await callback(client)
+                    finally:
+                        try:
+                            await client.disconnect()
+                        except Exception:
+                            # Teardown must not repeat an upload or mask its error.
+                            pass
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    if isinstance(exc, PermissionError) or not isinstance(exc, (BleakError, OSError)):
+                        raise
                     last_error = exc
                     if attempt >= retries:
                         raise
@@ -206,8 +216,8 @@ class BleTransport:
                 if client is None:
                     await self._disconnect(clear_device=False)
                     client = BleakClient(self._device)
-                    await client.connect()
                     self._client = client
+                    await client.connect()
                 result = await callback(client)
                 self._arm_disconnect_timer(client)
                 return result
@@ -218,6 +228,8 @@ class BleTransport:
                 # Bleak raises platform-specific errors for GATT Invalid PDU / disconnects.
                 last_error = exc
                 await self._disconnect(clear_device=False)
+                if isinstance(exc, PermissionError) or not isinstance(exc, (BleakError, OSError)):
+                    raise
                 if attempt >= retries:
                     self._device = None
                     raise
@@ -237,7 +249,7 @@ class BleTransport:
 
     async def probe(self) -> DeviceStatus:
         async def _run(client):
-            return await self._read_status(client)
+            return await self.read_status(client)
 
         return await self.with_client(_run, retries=1)
 

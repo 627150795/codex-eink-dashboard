@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from PIL import Image
 
 from codex_eink.ble import DeviceStatus
-from codex_eink.cli import UpdateOutcome, _once, collect_view, command_run, wait_for_refresh
+from codex_eink.cli import command_run
+from codex_eink.service import RuntimeState, UpdateOutcome, _once, collect_view, wait_for_refresh
 from codex_eink.config import AppConfig
 from codex_eink.events import CodexChanges
 from codex_eink.models import DashboardView, ProjectState, ProjectStatus, QuotaState, QuotaWindow
@@ -17,17 +18,27 @@ from codex_eink.service import FrameCache, frame_digest
 
 
 class CollectViewTests(unittest.TestCase):
+    def setUp(self):
+        self.state = RuntimeState()
+        self.sessions = MagicMock(last_success_at=time.time(), read_ok=True)
+        self.sessions.collect.return_value = []
+        patcher = patch("codex_eink.service.SessionSnapshotCache", return_value=self.sessions)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch("codex_eink.service.RuntimeState", return_value=self.state)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_live_quota_failure_keeps_last_successful_value(self):
         live_quota = QuotaState(primary=QuotaWindow(used_percent=82), plan_type="plus")
         with (
-            patch("codex_eink.cli.load_session_titles", return_value={}),
-            patch("codex_eink.cli.load_state_titles", return_value={}),
-            patch("codex_eink.cli.collect_projects", return_value=[]),
-            patch("codex_eink.cli.load_recent_thread_activity", return_value={}),
-            patch("codex_eink.cli.reconcile_live_activity", return_value=[]),
-            patch("codex_eink.cli.read_live_quota", side_effect=[live_quota, RuntimeError("down"), RuntimeError("down")]),
-            patch("codex_eink.cli.read_quota_fallback", side_effect=AssertionError("stale fallback used")),
-            patch("codex_eink.cli._LAST_SUCCESSFUL_LIVE_QUOTA", None),
+            patch("codex_eink.service.TitleSnapshotCache"),
+            patch.object(self.sessions, "collect", return_value=[]),
+            patch("codex_eink.service.load_recent_thread_activity", return_value={}),
+            patch("codex_eink.service.reconcile_live_activity", return_value=[]),
+            patch("codex_eink.service.read_live_quota", side_effect=[live_quota, RuntimeError("down"), RuntimeError("down")]),
+            patch("codex_eink.service.read_quota_fallback", side_effect=AssertionError("stale fallback used")),
+            patch.object(self.state, "quota", QuotaState()),
         ):
             before = collect_view(AppConfig(codex_home=Path("C:/codex-test"))).quota
             after = collect_view(AppConfig(codex_home=Path("C:/codex-test"))).quota
@@ -38,13 +49,12 @@ class CollectViewTests(unittest.TestCase):
         live_quota = QuotaState(primary=QuotaWindow(used_percent=100), plan_type="plus")
         historical_quota = QuotaState(primary=QuotaWindow(used_percent=70))
         with (
-            patch("codex_eink.cli.load_session_titles", return_value={}),
-            patch("codex_eink.cli.load_state_titles", return_value={}),
-            patch("codex_eink.cli.collect_projects", return_value=[]),
-            patch("codex_eink.cli.load_recent_thread_activity", return_value={}),
-            patch("codex_eink.cli.reconcile_live_activity", return_value=[]),
-            patch("codex_eink.cli.read_quota_fallback", return_value=historical_quota) as fallback,
-            patch("codex_eink.cli._LAST_SUCCESSFUL_LIVE_QUOTA", live_quota),
+            patch("codex_eink.service.TitleSnapshotCache"),
+            patch.object(self.sessions, "collect", return_value=[]),
+            patch("codex_eink.service.load_recent_thread_activity", return_value={}),
+            patch("codex_eink.service.reconcile_live_activity", return_value=[]),
+            patch("codex_eink.service.read_quota_fallback", return_value=historical_quota) as fallback,
+            patch.object(self.state, "quota", live_quota),
         ):
             view = collect_view(
                 AppConfig(codex_home=Path("C:/codex-test")),
@@ -59,14 +69,13 @@ class CollectViewTests(unittest.TestCase):
         stale_quota = QuotaState(primary=QuotaWindow(used_percent=58), plan_type="plus")
         live_quota = QuotaState(primary=QuotaWindow(used_percent=8), plan_type="plus")
         with (
-            patch("codex_eink.cli.load_session_titles", return_value={}),
-            patch("codex_eink.cli.load_state_titles", return_value={}),
-            patch("codex_eink.cli.collect_projects", return_value=[]),
-            patch("codex_eink.cli.load_recent_thread_activity", return_value={}),
-            patch("codex_eink.cli.reconcile_live_activity", return_value=[]),
-            patch("codex_eink.cli.read_live_quota", return_value=live_quota),
-            patch("codex_eink.cli.read_quota_fallback", side_effect=AssertionError("stale fallback used")),
-            patch("codex_eink.cli._LAST_SUCCESSFUL_LIVE_QUOTA", stale_quota),
+            patch("codex_eink.service.TitleSnapshotCache"),
+            patch.object(self.sessions, "collect", return_value=[]),
+            patch("codex_eink.service.load_recent_thread_activity", return_value={}),
+            patch("codex_eink.service.reconcile_live_activity", return_value=[]),
+            patch("codex_eink.service.read_live_quota", return_value=live_quota),
+            patch("codex_eink.service.read_quota_fallback", side_effect=AssertionError("stale fallback used")),
+            patch.object(self.state, "quota", stale_quota),
         ):
             view = collect_view(AppConfig(codex_home=Path("C:/codex-test")))
 
@@ -78,14 +87,13 @@ class CollectViewTests(unittest.TestCase):
             reset_quota = QuotaState(primary=QuotaWindow(used_percent=reset_used), plan_type="plus")
             with self.subTest(reset_used=reset_used):
                 with (
-                    patch("codex_eink.cli.load_session_titles", return_value={}),
-                    patch("codex_eink.cli.load_state_titles", return_value={}),
-                    patch("codex_eink.cli.collect_projects", return_value=[]),
-                    patch("codex_eink.cli.load_recent_thread_activity", return_value={}),
-                    patch("codex_eink.cli.reconcile_live_activity", return_value=[]),
-                    patch("codex_eink.cli.read_live_quota", return_value=reset_quota),
-                    patch("codex_eink.cli.read_quota_fallback", side_effect=AssertionError("fallback used")),
-                    patch("codex_eink.cli._LAST_SUCCESSFUL_LIVE_QUOTA", current_quota),
+                    patch("codex_eink.service.TitleSnapshotCache"),
+                            patch.object(self.sessions, "collect", return_value=[]),
+                    patch("codex_eink.service.load_recent_thread_activity", return_value={}),
+                    patch("codex_eink.service.reconcile_live_activity", return_value=[]),
+                    patch("codex_eink.service.read_live_quota", return_value=reset_quota),
+                    patch("codex_eink.service.read_quota_fallback", side_effect=AssertionError("fallback used")),
+                    patch.object(self.state, "quota", current_quota),
                 ):
                     view = collect_view(AppConfig(codex_home=Path("C:/codex-test")))
 
@@ -94,13 +102,12 @@ class CollectViewTests(unittest.TestCase):
     def test_transient_live_quota_error_is_retried_before_fallback(self):
         live_quota = QuotaState(primary=QuotaWindow(used_percent=20), plan_type="plus")
         with (
-            patch("codex_eink.cli.load_session_titles", return_value={}),
-            patch("codex_eink.cli.load_state_titles", return_value={}),
-            patch("codex_eink.cli.collect_projects", return_value=[]),
-            patch("codex_eink.cli.load_recent_thread_activity", return_value={}),
-            patch("codex_eink.cli.reconcile_live_activity", return_value=[]),
-            patch("codex_eink.cli.read_live_quota", side_effect=[RuntimeError("temporary"), live_quota]) as read_live,
-            patch("codex_eink.cli.read_quota_fallback", side_effect=AssertionError("stale fallback used")),
+            patch("codex_eink.service.TitleSnapshotCache"),
+            patch.object(self.sessions, "collect", return_value=[]),
+            patch("codex_eink.service.load_recent_thread_activity", return_value={}),
+            patch("codex_eink.service.reconcile_live_activity", return_value=[]),
+            patch("codex_eink.service.read_live_quota", side_effect=[RuntimeError("temporary"), live_quota]) as read_live,
+            patch("codex_eink.service.read_quota_fallback", side_effect=AssertionError("stale fallback used")),
         ):
             view = collect_view(AppConfig(codex_home=Path("C:/codex-test")))
         self.assertEqual(view.quota, live_quota)
@@ -108,26 +115,24 @@ class CollectViewTests(unittest.TestCase):
 
     def test_verified_api_plan_does_not_read_session_quota(self):
         with (
-            patch("codex_eink.cli.load_session_titles", return_value={}),
-            patch("codex_eink.cli.load_state_titles", return_value={}),
-            patch("codex_eink.cli.collect_projects", return_value=[]),
-            patch("codex_eink.cli.load_recent_thread_activity", return_value={}),
-            patch("codex_eink.cli.reconcile_live_activity", return_value=[]),
-            patch("codex_eink.cli.read_live_quota", return_value=QuotaState(plan_type="api")),
-            patch("codex_eink.cli.read_quota_fallback", side_effect=AssertionError("fallback used")),
+            patch("codex_eink.service.TitleSnapshotCache"),
+            patch.object(self.sessions, "collect", return_value=[]),
+            patch("codex_eink.service.load_recent_thread_activity", return_value={}),
+            patch("codex_eink.service.reconcile_live_activity", return_value=[]),
+            patch("codex_eink.service.read_live_quota", return_value=QuotaState(plan_type="api")),
+            patch("codex_eink.service.read_quota_fallback", side_effect=AssertionError("fallback used")),
         ):
             view = collect_view(AppConfig(codex_home=Path("C:/codex-test")))
         self.assertEqual(view.quota.plan_type, "api")
 
     def test_configured_api_plan_skips_live_and_session_quota_reads(self):
         with (
-            patch("codex_eink.cli.load_session_titles", return_value={}),
-            patch("codex_eink.cli.load_state_titles", return_value={}),
-            patch("codex_eink.cli.collect_projects", return_value=[]),
-            patch("codex_eink.cli.load_recent_thread_activity", return_value={}),
-            patch("codex_eink.cli.reconcile_live_activity", return_value=[]),
-            patch("codex_eink.cli.read_live_quota", side_effect=AssertionError("live quota used")),
-            patch("codex_eink.cli.read_quota_fallback", side_effect=AssertionError("fallback used")),
+            patch("codex_eink.service.TitleSnapshotCache"),
+            patch.object(self.sessions, "collect", return_value=[]),
+            patch("codex_eink.service.load_recent_thread_activity", return_value={}),
+            patch("codex_eink.service.reconcile_live_activity", return_value=[]),
+            patch("codex_eink.service.read_live_quota", side_effect=AssertionError("live quota used")),
+            patch("codex_eink.service.read_quota_fallback", side_effect=AssertionError("fallback used")),
         ):
             view = collect_view(AppConfig(codex_home=Path("C:/codex-test"), account_mode="api"))
         self.assertEqual(view.quota.plan_type, "api")
@@ -137,13 +142,12 @@ class CollectViewTests(unittest.TestCase):
         completed = ProjectState("done", "Done", ProjectStatus.DONE, now)
         failed = ProjectState("error", "Error", ProjectStatus.ERROR, now)
         with (
-            patch("codex_eink.cli.load_session_titles", return_value={}),
-            patch("codex_eink.cli.load_state_titles", return_value={}),
-            patch("codex_eink.cli.collect_projects", return_value=[completed, failed]),
-            patch("codex_eink.cli.load_recent_thread_activity", return_value={}),
-            patch("codex_eink.cli.reconcile_live_activity", return_value=[completed, failed]),
-            patch("codex_eink.cli.load_unread_thread_ids", return_value={"done", "error"}),
-            patch("codex_eink.cli.read_quota_fallback", return_value=QuotaState()),
+            patch("codex_eink.service.TitleSnapshotCache"),
+            patch.object(self.sessions, "collect", return_value=[completed, failed]),
+            patch("codex_eink.service.load_recent_thread_activity", return_value={}),
+            patch("codex_eink.service.reconcile_live_activity", return_value=[completed, failed]),
+            patch("codex_eink.service.load_unread_thread_ids", return_value={"done", "error"}),
+            patch("codex_eink.service.read_quota_fallback", return_value=QuotaState()),
         ):
             view = collect_view(AppConfig(codex_home=Path("C:/codex-test")), live_quota=False)
         self.assertEqual(
@@ -192,15 +196,16 @@ class RefreshSchedulingTests(unittest.TestCase):
         with (
             patch("codex_eink.cli._config", return_value=config),
             patch("codex_eink.cli.CodexEventWatcher", return_value=watcher),
-            patch("codex_eink.cli._transport", return_value=transport) as make_transport,
-            patch("codex_eink.cli._once", side_effect=fake_once),
-            patch("codex_eink.cli.collect_view", side_effect=AssertionError("duplicate collection")),
-            patch("codex_eink.cli.wait_for_refresh", return_value=True),
+            patch("codex_eink.service._transport", return_value=transport) as make_transport,
+            patch("codex_eink.service._once", side_effect=fake_once),
+            patch("codex_eink.service.collect_view", side_effect=AssertionError("duplicate collection")),
+            patch("codex_eink.service.wait_for_refresh", return_value=True),
+            patch("codex_eink.service._read_live_quota_with_retry", return_value=None),
         ):
             self.assertEqual(command_run(args), 0)
 
-        self.assertEqual(calls[0]["live_quota"], True)
-        self.assertEqual(calls[0]["use_quota_fallback"], True)
+        self.assertEqual(calls[0]["live_quota"], False)
+        self.assertEqual(calls[0]["use_quota_fallback"], False)
         self.assertEqual(calls[1]["live_quota"], False)
         self.assertEqual(calls[1]["use_quota_fallback"], False)
         self.assertIs(calls[0]["transport"], transport)
@@ -230,9 +235,10 @@ class RefreshSchedulingTests(unittest.TestCase):
         with (
             patch("codex_eink.cli._config", return_value=config),
             patch("codex_eink.cli.CodexEventWatcher", return_value=watcher),
-            patch("codex_eink.cli._transport", return_value=transport) as make_transport,
-            patch("codex_eink.cli._once", side_effect=fake_once),
-            patch("codex_eink.cli.wait_for_refresh", return_value=True),
+            patch("codex_eink.service._transport", return_value=transport) as make_transport,
+            patch("codex_eink.service._once", side_effect=fake_once),
+            patch("codex_eink.service.wait_for_refresh", return_value=True),
+            patch("codex_eink.service._read_live_quota_with_retry", return_value=None),
         ):
             self.assertEqual(command_run(args), 0)
 
@@ -253,9 +259,9 @@ class RefreshSchedulingTests(unittest.TestCase):
             transport = MagicMock()
             view = DashboardView(global_status="IDLE")
             with (
-                patch("codex_eink.cli._transport", return_value=transport),
-                patch("codex_eink.cli.collect_view", return_value=view),
-                patch("codex_eink.cli.render_dashboard", return_value=image),
+                patch("codex_eink.service._transport", return_value=transport),
+                patch("codex_eink.service.collect_view", return_value=view),
+                patch("codex_eink.service.render_dashboard", return_value=image),
             ):
                 outcome = asyncio.run(
                     _once(
@@ -284,9 +290,9 @@ class RefreshSchedulingTests(unittest.TestCase):
             transport = MagicMock()
             view = DashboardView(global_status="IDLE")
             with (
-                patch("codex_eink.cli._transport", return_value=transport),
-                patch("codex_eink.cli.collect_view", return_value=view),
-                patch("codex_eink.cli.render_dashboard", return_value=image),
+                patch("codex_eink.service._transport", return_value=transport),
+                patch("codex_eink.service.collect_view", return_value=view),
+                patch("codex_eink.service.render_dashboard", return_value=image),
             ):
                 outcome = asyncio.run(
                     _once(
@@ -306,7 +312,7 @@ class RefreshSchedulingTests(unittest.TestCase):
             image = Image.new("1", (212, 104), 1)
             status = DeviceStatus(0, (212, 104), False, 1.2, 3.7, 24, True, True)
             transport = MagicMock()
-            transport._read_status = AsyncMock(return_value=status)
+            transport.read_status = AsyncMock(return_value=status)
             transport.write_packets = AsyncMock()
 
             async def with_client(callback, *, retries):
@@ -316,9 +322,9 @@ class RefreshSchedulingTests(unittest.TestCase):
             transport.with_client = AsyncMock(side_effect=with_client)
             view = DashboardView(global_status="IDLE")
             with (
-                patch("codex_eink.cli._transport", return_value=transport),
-                patch("codex_eink.cli.collect_view", return_value=view),
-                patch("codex_eink.cli.render_dashboard", return_value=image),
+                patch("codex_eink.service._transport", return_value=transport),
+                patch("codex_eink.service.collect_view", return_value=view),
+                patch("codex_eink.service.render_dashboard", return_value=image),
             ):
                 outcome = asyncio.run(
                     _once(
@@ -330,7 +336,7 @@ class RefreshSchedulingTests(unittest.TestCase):
 
         self.assertTrue(outcome.message.startswith("uploaded "))
         transport.with_client.assert_awaited_once()
-        transport._read_status.assert_awaited_once()
+        transport.read_status.assert_awaited_once()
         transport.write_packets.assert_awaited_once()
         transport.probe.assert_not_called()
         transport.upload.assert_not_called()

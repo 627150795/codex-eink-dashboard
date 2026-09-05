@@ -1,9 +1,27 @@
+import io
+import threading
 import unittest
+from unittest.mock import Mock, patch
 
-from codex_eink.quota import parse_rate_limits, quota_from_rate_limit_error
+from codex_eink.quota import parse_rate_limits, quota_from_rate_limit_error, read_live_quota
 
 
 class QuotaTests(unittest.TestCase):
+    def test_cancelled_query_terminates_process_and_closes_pipes(self):
+        cancelled = threading.Event()
+        process = Mock(stdin=io.StringIO(), stdout=io.StringIO(""))
+        process.poll.return_value = None
+        # Cancellation arrives after the subprocess has actually been opened.
+        process.stdin.write = lambda _: cancelled.set()
+        with patch("codex_eink.quota.subprocess.Popen", return_value=process):
+            with self.assertRaises(InterruptedError):
+                read_live_quota(executable="fake-codex", cancel_event=cancelled)
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once_with(timeout=2)
+        self.assertTrue(process.stdin.closed)
+        self.assertTrue(process.stdout.closed)
+
+
     def test_parse_live_rate_limits(self):
         quota = parse_rate_limits(
             {

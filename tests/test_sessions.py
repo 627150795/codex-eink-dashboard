@@ -33,6 +33,67 @@ def write_rollout(path: Path, rows):
 
 
 class SessionCollectorTests(unittest.TestCase):
+    def test_same_timestamp_events_and_head_tail_overlap_preserve_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rollout-same-time.jsonl"
+            rows = [
+                row("2026-07-20T00:00:00Z", "session_meta", {"id": "same"}),
+                row("2026-07-20T00:00:01Z", "event_msg", {"type": "task_started", "turn_id": "t"}),
+                row("2026-07-20T00:00:01Z", "event_msg", {"type": "task_complete", "turn_id": "t"}),
+            ]
+            write_rollout(path, rows)
+            self.assertEqual(parse_rollout(path, {}).status, ProjectStatus.DONE)
+            parsed = sessions_module._bounded_rollout_rows(path, chunk_size=8)
+            self.assertEqual(parsed, [json.loads(item) for item in rows])
+            write_rollout(path, [rows[0]] + [row("2026-07-20T00:00:01Z", "event_msg", {"type": "token_count"})] * 5)
+            parsed = sessions_module._bounded_rollout_rows(path, chunk_size=8)
+            self.assertEqual(len(parsed), 6)
+
+    def test_snapshot_health_retains_failed_rollout_and_recovers_without_event(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "sessions"
+            path = root / "rollout-health.jsonl"
+            rows = [row("2026-07-20T00:00:00Z", "session_meta", {"id": "health"})]
+            write_rollout(path, rows)
+            cache = SessionSnapshotCache(root)
+            with patch("codex_eink.sessions.time.time", return_value=100):
+                original = cache.collect({})
+            write_rollout(path, rows + [row("2026-07-20T00:00:01Z", "event_msg", {"type": "task_started"})])
+            with patch("codex_eink.sessions.parse_rollout", side_effect=PermissionError):
+                self.assertEqual(cache.collect({}, changed_paths=[]), original)
+            self.assertFalse(cache.read_ok)
+            self.assertEqual(cache.last_success_at, 100)
+            with patch("codex_eink.sessions.time.time", return_value=200):
+                self.assertEqual(cache.collect({}, changed_paths=[])[0].status, ProjectStatus.ACTIVE)
+            self.assertTrue(cache.read_ok)
+            self.assertEqual(cache.last_success_at, 200)
+            with patch("codex_eink.sessions.os.scandir", side_effect=PermissionError):
+                self.assertEqual(len(cache.collect({}, changed_paths=[])), 1)
+            self.assertFalse(cache.read_ok)
+            self.assertEqual(cache.last_success_at, 200)
+
+    def test_snapshot_distinguishes_missing_root_from_empty_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "sessions"
+            cache = SessionSnapshotCache(root)
+            self.assertEqual(cache.collect({}), [])
+            self.assertFalse(cache.read_ok)
+            self.assertIsNone(cache.last_success_at)
+            root.mkdir()
+            self.assertEqual(cache.collect({}), [])
+            self.assertTrue(cache.read_ok)
+            self.assertIsNotNone(cache.last_success_at)
+
+    def test_strict_unread_read_exposes_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state.json"
+            self.assertEqual(load_unread_thread_ids(path), set())
+            with self.assertRaises(FileNotFoundError):
+                load_unread_thread_ids(path, strict=True)
+            path.write_text("{", encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                load_unread_thread_ids(path, strict=True)
+
     def test_recent_thread_activity_keeps_latest_timestamp_per_thread(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "logs.sqlite"
@@ -103,6 +164,22 @@ class SessionCollectorTests(unittest.TestCase):
                 connection.commit()
                 connection.close()
                 self.assertEqual(cache.collect(changed_sources={"state_db"})["thread"], "Index title")
+
+    def test_title_cache_retains_titles_when_existing_database_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state_5.sqlite"
+            connection = sqlite3.connect(path)
+            connection.execute("CREATE TABLE threads (id TEXT, title TEXT, thread_source TEXT)")
+            connection.execute("INSERT INTO threads VALUES ('thread', 'Saved title', 'user')")
+            connection.commit()
+            connection.close()
+            cache = TitleSnapshotCache(folder)
+            self.assertEqual(cache.collect(), {"thread": "Saved title"})
+            with patch("codex_eink.sessions.sqlite3.connect", side_effect=sqlite3.OperationalError("locked")):
+                self.assertEqual(cache.collect(), {"thread": "Saved title"})
+                self.assertEqual(cache.collect(changed_sources={"state_db"}), {"thread": "Saved title"})
+            path.unlink()
+            self.assertEqual(cache.collect(), {})
 
     def test_snapshot_cache_reparses_only_changed_rollout(self):
         with tempfile.TemporaryDirectory() as folder:

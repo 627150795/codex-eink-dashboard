@@ -61,6 +61,7 @@ class CodexEventWatcher:
         self._pending_sources: set[str] = set()
         self._pending_rollout_paths: set[Path] = set()
         self._revision = 0
+        self._stopped = False
         self._observer: Observer | None = None
 
     def is_relevant_path(self, path: str | Path) -> bool:
@@ -131,16 +132,29 @@ class CodexEventWatcher:
     def wait(self, timeout: float | None) -> bool:
         return self._event.wait(timeout)
 
+    def wake(self) -> None:
+        """Wake the monitor without marking source data as changed."""
+        with self._lock:
+            self._event.set()
+
     def quiet_remaining(self, seconds: float) -> float:
         with self._lock:
             if self._last_signal_at is None:
                 return 0.0
             return max(0.0, self._last_signal_at + seconds - self._clock())
 
-    def wait_until_quiet(self, seconds: float) -> None:
+    def wait_until_quiet(self, seconds: float, *, max_wait_seconds: float = 5.0) -> None:
+        deadline = self._clock() + max_wait_seconds
         while True:
-            self._event.clear()
-            remaining = self.quiet_remaining(seconds)
+            with self._lock:
+                if self._stopped:
+                    return
+                self._event.clear()
+                now = self._clock()
+                remaining = min(
+                    0.0 if self._last_signal_at is None else self._last_signal_at + seconds - now,
+                    deadline - now,
+                )
             if remaining <= 0:
                 return
             self._event.wait(remaining)
@@ -148,12 +162,17 @@ class CodexEventWatcher:
     def start(self) -> None:
         if self._observer is not None:
             return
+        with self._lock:
+            self._stopped = False
         observer = Observer()
         observer.schedule(_CodexChangeHandler(self), str(self.codex_home), recursive=True)
         observer.start()
         self._observer = observer
 
     def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            self._event.set()
         if self._observer is None:
             return
         self._observer.stop()
