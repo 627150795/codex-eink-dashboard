@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -43,11 +44,150 @@ class SessionCollectorTests(unittest.TestCase):
             ]
             write_rollout(path, rows)
             self.assertEqual(parse_rollout(path, {}).status, ProjectStatus.DONE)
-            parsed = sessions_module._bounded_rollout_rows(path, chunk_size=8)
+            parsed, complete = sessions_module._bounded_rollout_rows(path, chunk_size=8)
             self.assertEqual(parsed, [json.loads(item) for item in rows])
+            self.assertTrue(complete)
             write_rollout(path, [rows[0]] + [row("2026-07-20T00:00:01Z", "event_msg", {"type": "token_count"})] * 5)
-            parsed = sessions_module._bounded_rollout_rows(path, chunk_size=8)
+            parsed, complete = sessions_module._bounded_rollout_rows(path, chunk_size=8)
             self.assertEqual(len(parsed), 6)
+            self.assertTrue(complete)
+
+    def test_unread_empty_defaults_differ_from_unsupported_shapes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state.json"
+            for payload in ({}, {"electron-persisted-atom-state": {}}, {
+                "electron-persisted-atom-state": {"unread-thread-ids-by-host-v1": {"local": []}}
+            }):
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                self.assertEqual(load_unread_thread_ids(path, strict=True), set())
+            invalid = [
+                {"electron-persisted-atom-state": []},
+                {"electron-persisted-atom-state": {"unread-thread-ids-by-host-v2": {}}},
+                {"electron-persisted-atom-state": {"unread-thread-ids-by-host-v1": []}},
+                {"electron-persisted-atom-state": {"unread-thread-ids-by-host-v1": {"local": "thread"}}},
+                {"electron-persisted-atom-state": {"unread-thread-ids-by-host-v1": {"local": [1]}}},
+            ]
+            for payload in invalid:
+                with self.subTest(payload=payload):
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        load_unread_thread_ids(path, strict=True)
+
+    def test_title_index_skips_non_object_and_invalid_id_records(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "index.jsonl"
+            path.write_text('\n'.join(json.dumps(value) for value in [
+                [], None, {"id": [], "thread_name": "Invalid"}, {"id": "thread", "thread_name": "Valid"},
+            ]), encoding="utf-8")
+            self.assertEqual(load_session_titles(path), {"thread": "Valid"})
+
+    def test_subagents_do_not_consume_user_task_limit_or_cache_slots(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for index, metadata in enumerate([
+                {"id": "user", "thread_source": "user"},
+                {"id": "sub", "thread_source": "subagent"},
+                {"id": "legacy-sub", "source": {"subagent": {}}},
+            ]):
+                path = root / f"rollout-{index}.jsonl"
+                write_rollout(path, [row("2026-07-20T00:00:00Z", "session_meta", metadata)])
+                os.utime(path, (index + 100, index + 100))
+            cache = SessionSnapshotCache(root, max_files=1)
+            self.assertEqual([p.session_id for p in cache.collect({})], ["user"])
+            self.assertTrue(cache.read_ok)
+            self.assertEqual(len(cache._entries), 1)
+            self.assertEqual([p.session_id for p in collect_projects(root, {}, max_files=1)], ["user"])
+
+    def test_scan_budget_bounds_event_bursts_and_preserves_snapshot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "rollout-user.jsonl"
+            write_rollout(path, [row("2026-07-20T00:00:00Z", "session_meta", {"id": "user"})])
+            os.utime(path, (100, 100))
+            cache = SessionSnapshotCache(root, max_files=1)
+            saved = cache.collect({})
+            success_at = cache.last_success_at
+            changed = []
+            for index in range(2):
+                path = root / f"rollout-sub-{index}.jsonl"
+                write_rollout(path, [row("2026-07-20T00:00:00Z", "session_meta", {"id": f"sub-{index}", "thread_source": "subagent"})])
+                os.utime(path, (101 + index, 101 + index))
+                changed.append(path)
+            with patch("codex_eink.sessions._MAX_ROLLOUT_SCAN_FILES", 2):
+                self.assertEqual(cache.collect({}, changed_paths=changed), saved)
+            self.assertFalse(cache.scan_complete)
+            self.assertFalse(cache.read_ok)
+            self.assertEqual(cache.last_success_at, success_at)
+            self.assertEqual(cache.collect({}, changed_paths=[]), saved)
+            self.assertFalse(cache.read_ok)
+
+    def test_tail_budget_keeps_previous_state_and_first_read_is_unknown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "rollout-large.jsonl"
+            rows = [
+                row("2026-07-20T00:00:00Z", "session_meta", {"id": "large"}),
+                row("2026-07-20T00:00:01Z", "event_msg", {"type": "task_started", "turn_id": "old"}),
+            ]
+            write_rollout(path, rows)
+            cache = SessionSnapshotCache(root)
+            saved = cache.collect({})
+            success_at = cache.last_success_at
+            rows += [row("2026-07-20T00:00:02Z", "event_msg", {"type": "token_count", "padding": "x" * 100})] * 30
+            write_rollout(path, rows)
+            bounded = sessions_module._bounded_rollout_rows
+            with patch("codex_eink.sessions._bounded_rollout_rows", side_effect=lambda path, **kwargs: bounded(
+                path, chunk_size=128, max_tail_bytes=512, **kwargs
+            )):
+                self.assertEqual(cache.collect({}, changed_paths=[path]), saved)
+                self.assertFalse(cache.read_ok)
+                self.assertEqual(cache.last_success_at, success_at)
+                first = SessionSnapshotCache(root)
+                self.assertEqual(first.collect({})[0].status, ProjectStatus.UNKNOWN)
+                self.assertFalse(first.read_ok)
+                with patch("codex_eink.sessions.parse_rollout") as parse:
+                    self.assertEqual(cache.collect({}, changed_paths=[]), saved)
+                    parse.assert_not_called()
+                self.assertFalse(cache.read_ok)
+                write_rollout(path, rows + [row("2026-07-20T00:00:03Z", "event_msg", {"type": "task_started", "turn_id": "new"})])
+                self.assertEqual(cache.collect({}, changed_paths=[path])[0].turn_id, "new")
+                self.assertTrue(cache.read_ok)
+
+    def test_blocking_user_input_waits_until_matching_output_but_async_does_not(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rollout-input.jsonl"
+            rows = [
+                row("2026-07-20T00:00:00Z", "session_meta", {"id": "input"}),
+                row("2026-07-20T00:00:01Z", "event_msg", {"type": "task_started", "turn_id": "t"}),
+                row("2026-07-20T00:00:02Z", "response_item", {"type": "function_call", "name": "request_user_input", "call_id": "q"}),
+            ]
+            write_rollout(path, rows)
+            waiting = parse_rollout(path, {})
+            self.assertEqual(waiting.status, ProjectStatus.WAITING)
+            self.assertEqual(waiting.waiting_reason, "user_input")
+            self.assertEqual(reconcile_live_activity([waiting], {}, now=waiting.updated_at + 1000)[0].status, ProjectStatus.WAITING)
+            rows.append(row("2026-07-20T00:00:03Z", "response_item", {"type": "function_call_output", "call_id": "other"}))
+            write_rollout(path, rows)
+            self.assertEqual(parse_rollout(path, {}).status, ProjectStatus.WAITING)
+            rows.append(row("2026-07-20T00:00:04Z", "response_item", {"type": "function_call_output", "call_id": "q"}))
+            write_rollout(path, rows)
+            self.assertEqual(parse_rollout(path, {}).status, ProjectStatus.ACTIVE)
+            rows.append(row("2026-07-20T00:00:05Z", "response_item", {"type": "function_call", "name": "request_user_input_async", "call_id": "async"}))
+            write_rollout(path, rows)
+            self.assertEqual(parse_rollout(path, {}).status, ProjectStatus.ACTIVE)
+
+    def test_terminal_timestamp_is_not_extended_by_later_bookkeeping(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rollout-terminal-time.jsonl"
+            write_rollout(path, [
+                row("2026-07-20T00:00:00Z", "session_meta", {"id": "terminal"}),
+                row("2026-07-20T00:00:01Z", "event_msg", {"type": "task_started", "turn_id": "t"}),
+                row("2026-07-20T00:00:02Z", "event_msg", {"type": "task_complete", "turn_id": "t"}),
+                row("2026-07-20T03:00:02Z", "event_msg", {"type": "token_count"}),
+            ])
+            project = parse_rollout(path, {})
+            self.assertEqual(project.status, ProjectStatus.DONE)
+            self.assertEqual(project.updated_at - project.terminal_timestamp, 10800)
 
     def test_snapshot_health_retains_failed_rollout_and_recovers_without_event(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -15,7 +15,7 @@ def terminal_notification_visible(project: ProjectState, *, now: float) -> bool:
     return (
         project.status in _TERMINAL_STATUSES
         and project.unread
-        and now - project.updated_at < TERMINAL_NOTIFICATION_TTL
+        and now - project.terminal_timestamp < TERMINAL_NOTIFICATION_TTL
     )
 
 
@@ -29,7 +29,7 @@ def terminal_notification_projects(
     seen: set[str] = set()
     output: list[ProjectState] = []
     for status in (ProjectStatus.DONE, ProjectStatus.ERROR):
-        for project in sorted(projects, key=lambda item: item.updated_at, reverse=True):
+        for project in sorted(projects, key=lambda item: item.terminal_timestamp, reverse=True):
             if project.status != status or not terminal_notification_visible(project, now=now):
                 continue
             if project.alert_id in seen:
@@ -51,7 +51,7 @@ def apply_terminal_notification_state(
         unread = (
             project.status in _TERMINAL_STATUSES
             and project.session_id in unread_ids
-            and now - project.updated_at < TERMINAL_NOTIFICATION_TTL
+            and now - project.terminal_timestamp < TERMINAL_NOTIFICATION_TTL
         )
         output.append(dataclasses.replace(project, unread=unread))
     return output

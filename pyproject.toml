@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-eink-dashboard"
-version = "0.1.0"
+version = "2.0.1"
 description = "Local Codex task and quota dashboard for SKD-CLOCK e-ink displays"
 requires-python = ">=3.11"
 dependencies = [

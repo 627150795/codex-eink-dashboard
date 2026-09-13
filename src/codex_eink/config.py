@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,8 @@ class AppConfig:
             raise ValueError("poll intervals are too aggressive for an e-ink display")
         if self.coalesce_seconds <= 0:
             raise ValueError("coalesce_seconds must be greater than zero")
+        if any(not math.isfinite(value) or value <= 0 for value in (self.scan_timeout_seconds, self.status_timeout_seconds)):
+            raise ValueError("BLE timeouts must be finite and greater than zero")
         if self.ble_keepalive_seconds < 0:
             raise ValueError("ble_keepalive_seconds must be zero or greater")
         if self.codex_home is None:

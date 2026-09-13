@@ -184,6 +184,7 @@ class RefreshSchedulingTests(unittest.TestCase):
         )
         calls = []
         transport = MagicMock()
+        transport.last_device_address = "test-device"
         transport.close = AsyncMock()
 
         async def fake_once(_config, **kwargs):
@@ -220,6 +221,7 @@ class RefreshSchedulingTests(unittest.TestCase):
         watcher.__exit__.return_value = None
         watcher.revision = 0
         transport = MagicMock()
+        transport.last_device_address = "test-device"
         transport.ensure_connected = AsyncMock(return_value=True)
         transport.close = AsyncMock()
         calls = 0
@@ -253,10 +255,11 @@ class RefreshSchedulingTests(unittest.TestCase):
                 digest="old",
                 synced_at=1,
                 resolution=(212, 104),
-                battery_display=3.5,
+                target={"device_address": "test-device", "name_prefix": "SKD-CLOCK", "image_index": 0},
             )
             image = Image.new("1", (212, 104), 0)
             transport = MagicMock()
+            transport.last_device_address = "test-device"
             view = DashboardView(global_status="IDLE")
             with (
                 patch("codex_eink.service._transport", return_value=transport),
@@ -285,9 +288,10 @@ class RefreshSchedulingTests(unittest.TestCase):
                 digest=frame_digest(image),
                 synced_at=1,
                 resolution=(212, 104),
-                battery_display=3.5,
+                target={"device_address": "test-device", "name_prefix": "SKD-CLOCK", "image_index": 0},
             )
             transport = MagicMock()
+            transport.last_device_address = "test-device"
             view = DashboardView(global_status="IDLE")
             with (
                 patch("codex_eink.service._transport", return_value=transport),
@@ -312,6 +316,7 @@ class RefreshSchedulingTests(unittest.TestCase):
             image = Image.new("1", (212, 104), 1)
             status = DeviceStatus(0, (212, 104), False, 1.2, 3.7, 24, True, True)
             transport = MagicMock()
+            transport.last_device_address = "test-device"
             transport.read_status = AsyncMock(return_value=status)
             transport.write_packets = AsyncMock()
 

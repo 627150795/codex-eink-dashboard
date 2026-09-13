@@ -17,7 +17,7 @@ from PIL import Image
 from .ble import BleTransport, DeviceStatus
 from .config import AppConfig
 from .events import CodexEventWatcher
-from .models import DashboardView, QuotaState
+from .models import DashboardView, QuotaState, SUPPORTED_RESOLUTIONS
 from .notifications import apply_terminal_notification_state
 from .protocol import build_bw_packets, build_bwr_packets
 from .quota import read_live_quota, read_quota_fallback
@@ -41,25 +41,6 @@ def quantize_sync_time(epoch: float, interval_seconds: int = 300) -> float:
     return float(int(epoch) - int(epoch) % interval_seconds)
 
 
-def quantize_battery_voltage(
-    voltage: float | None,
-    previous_display: float | None = None,
-    *,
-    step: float = 0.1,
-    hold: float = 0.08,
-) -> float | None:
-    """Stabilize BAT x.xV so millivolt noise cannot force full-frame refreshes.
-
-    Keep the last displayed 0.1 V bucket until the live voltage moves at least
-    ``hold`` volts away from that displayed value, then snap to the nearest step.
-    """
-    if voltage is None:
-        return previous_display
-    if previous_display is None or abs(float(voltage) - float(previous_display)) >= hold:
-        return round(round(float(voltage) / step) * step, 1)
-    return round(float(previous_display), 1)
-
-
 class FrameCache:
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -80,15 +61,14 @@ class FrameCache:
         digest: str,
         synced_at: float,
         resolution: tuple[int, int],
-        battery_display: float | None = None,
+        target: dict | None = None,
     ) -> None:
         payload: dict = {
             "frame_digest": digest,
             "synced_at": synced_at,
             "resolution": list(resolution),
+            "target": target,
         }
-        if battery_display is not None:
-            payload["battery_display"] = round(float(battery_display), 1)
         self._value = payload
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = None
@@ -199,7 +179,7 @@ def collect_view(
         task_success_at = min(task_success_at, state.activity_success_at)
     poll_seconds = config.active_poll_seconds if any(item.status.value in {"active", "waiting"} for item in projects) else config.idle_poll_seconds
     view = reduce_dashboard(projects, quota, now=now, last_success_at=task_success_at, poll_seconds=poll_seconds)
-    tasks_fresh = view.fresh and task_success_at > 0
+    tasks_fresh = bool(view.fresh and task_success_at > 0 and project_cache.snapshot_complete)
     fresh = tasks_fresh and quota_fresh
     return dataclasses.replace(
         view,
@@ -227,15 +207,19 @@ def _cached_resolution(config: AppConfig, cached: dict) -> tuple[int, int] | Non
         return config.resolution
     value = cached.get("resolution")
     if isinstance(value, list) and len(value) == 2:
-        return int(value[0]), int(value[1])
+        try:
+            resolution = int(value[0]), int(value[1])
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if resolution in SUPPORTED_RESOLUTIONS:
+            return resolution
     return None
 
 
-def _cached_battery(cached: dict) -> float | None:
-    value = cached.get("battery_display")
-    if isinstance(value, (int, float)):
-        return float(value)
-    return None
+def _frame_target(config: AppConfig, address: str | None) -> dict | None:
+    if not isinstance(address, str) or not address.strip():
+        return None
+    return {"device_address": address.strip().casefold(), "name_prefix": config.device_name_prefix, "image_index": config.image_index}
 
 
 def _build_packets(config: AppConfig, image: Image.Image, status: DeviceStatus, resolution: tuple[int, int]):
@@ -265,16 +249,16 @@ async def _once(
     active_transport = transport or _transport(config)
     cache = cache if cache is not None else FrameCache(preview_path.parent / ".state.json")
     cached = cache.load()
-    resolution = _cached_resolution(config, cached)
-    battery_display = _cached_battery(cached)
-    previous = cached.get("frame_digest")
+    target = _frame_target(config, config.device_address or active_transport.last_device_address)
+    same_target = target is not None and cached.get("target") == target
+    resolution = _cached_resolution(config, cached if same_target else {})
+    previous = cached.get("frame_digest") if same_target else None
     stale = is_stale or (lambda: False)
     view = await asyncio.to_thread(
         collect_view, config, live_quota=live_quota, use_quota_fallback=use_quota_fallback,
         project_cache=project_cache, changed_rollouts=changed_rollouts,
         title_cache=title_cache, changed_sources=changed_sources, state=state,
     )
-    view = dataclasses.replace(view, battery_voltage=battery_display)
     if resolution is not None:
         image = render_dashboard(view, resolution, orientation=config.orientation)
         if not force and not should_upload(frame_digest(image), previous):
@@ -289,9 +273,9 @@ async def _once(
         if resolution is not None and status.resolution != resolution:
             raise ValueError(f"device resolution {status.resolution} does not match frame {resolution}")
         live_resolution = status.resolution
-        live_battery = quantize_battery_voltage(status.voltage, battery_display)
-        live_view = dataclasses.replace(view, battery_voltage=live_battery)
-        image = render_dashboard(live_view, live_resolution, orientation=config.orientation)
+        live_target = _frame_target(config, getattr(client, "address", None) or active_transport.last_device_address or config.device_address)
+        previous = cached.get("frame_digest") if live_target is not None and cached.get("target") == live_target else None
+        image = render_dashboard(view, live_resolution, orientation=config.orientation)
         digest = frame_digest(image)
         message = "unchanged"
         if force or should_upload(digest, previous):
@@ -301,14 +285,14 @@ async def _once(
                 packets = _build_packets(config, image, status, live_resolution)
                 await active_transport.write_packets(client, packets, expected_resolution=live_resolution, status=status)
                 message = f"uploaded {len(packets)} packets"
-        return UpdateOutcome(message, status, bool(view.active_projects)), image, digest, live_battery
+        return UpdateOutcome(message, status, bool(view.active_projects)), image, digest, live_target
 
-    outcome, image, digest, battery = await active_transport.with_client(session, retries=2)
+    outcome, image, digest, target = await active_transport.with_client(session, retries=2)
     if outcome.message != "superseded":
         assert outcome.status is not None
         try:
             # Cache updates memory before disk, so a failed save cannot resend this frame.
-            cache.save(digest=digest, synced_at=time.time(), resolution=outcome.status.resolution, battery_display=battery)
+            cache.save(digest=digest, synced_at=time.time(), resolution=outcome.status.resolution, target=target)
         except OSError as exc:
             print(f"frame cache save failed: {exc}", file=sys.stderr, flush=True)
         if outcome.message != "unchanged" or not preview_path.exists():

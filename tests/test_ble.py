@@ -65,16 +65,47 @@ class BleTests(unittest.IsolatedAsyncioTestCase):
             await transport.upload_with_client(client, [b"packet"], expected_resolution=(296, 128))
         self.assertEqual(client.writes, [])
 
+    async def test_hanging_gatt_operations_have_a_deadline(self):
+        for operation in ("start_notify", "stop_notify", "write_gatt_char"):
+            with self.subTest(operation=operation):
+                cancelled = asyncio.Event()
+
+                async def hang(*_args, **_kwargs):
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        cancelled.set()
+
+                client = FakeClient(status_packet())
+                setattr(client, operation, hang)
+                transport = BleTransport(status_timeout=0.01)
+                task = asyncio.create_task(transport.upload_with_client(client, [b"packet"], expected_resolution=(296, 128)))
+                try:
+                    await asyncio.wait({task}, timeout=0.5)
+                    self.assertTrue(task.done(), f"{operation} exceeded its deadline")
+                    if operation == "stop_notify":
+                        self.assertEqual(task.result().resolution, (296, 128))
+                        self.assertEqual(client.writes, [b"packet"])
+                    else:
+                        with self.assertRaises(TimeoutError):
+                            task.result()
+                    self.assertTrue(cancelled.is_set())
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
     async def test_find_device_uses_address_lookup_when_address_is_configured(self):
         device = types.SimpleNamespace(address="AA:BB", name="SKD-CLOCK")
         scanner = Mock()
         scanner.find_device_by_address = AsyncMock(return_value=device)
         scanner.discover = AsyncMock(return_value=[])
 
+        transport = BleTransport(address="AA:BB", scan_timeout=3.5)
         with self._fake_bleak(scanner):
-            found = await BleTransport(address="AA:BB", scan_timeout=3.5)._find_device()
+            found = await transport._find_device()
 
         self.assertIs(found, device)
+        self.assertEqual(transport.last_device_address, device.address)
         scanner.find_device_by_address.assert_awaited_once_with("AA:BB", timeout=3.5)
         scanner.discover.assert_not_awaited()
 
@@ -177,6 +208,87 @@ class BleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await transport.with_client(callback, retries=2), "uploaded")
         callback.assert_awaited_once()
 
+    async def test_hanging_disconnect_does_not_repeat_completed_callback(self):
+        for keepalive in (0, 20, None):
+            with self.subTest(keepalive=keepalive):
+                client = AsyncMock()
+                client.is_connected = True
+                async def hang():
+                    await asyncio.Event().wait()
+
+                client.disconnect.side_effect = hang
+                transport = BleTransport(status_timeout=0.01, keepalive_seconds=keepalive)
+                transport._find_device = AsyncMock(return_value=object())
+                callback = AsyncMock(return_value="uploaded")
+
+                async def finish():
+                    result = await transport.with_client(callback, retries=2)
+                    await transport.close()
+                    return result
+
+                with self._fake_bleak(Mock(), Mock(return_value=client)):
+                    task = asyncio.create_task(finish())
+                    try:
+                        await asyncio.wait({task}, timeout=0.5)
+                        self.assertTrue(task.done(), "disconnect exceeded its deadline")
+                        self.assertEqual(task.result(), "uploaded")
+                    finally:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                callback.assert_awaited_once()
+                client.disconnect.assert_awaited_once()
+                self.assertIsNone(transport._client)
+
+    async def test_cancelled_upload_bounds_disconnect_cleanup(self):
+        for keepalive in (0, None):
+            with self.subTest(keepalive=keepalive):
+                started = asyncio.Event()
+
+                async def hang(*_args, **_kwargs):
+                    started.set()
+                    await asyncio.Event().wait()
+
+                client = FakeClient(status_packet())
+                client.connect = AsyncMock()
+                client.write_gatt_char = AsyncMock(side_effect=hang)
+                client.disconnect = AsyncMock(side_effect=hang)
+                transport = BleTransport(status_timeout=0.01, keepalive_seconds=keepalive)
+                transport._find_device = AsyncMock(return_value=object())
+                with self._fake_bleak(Mock(), Mock(return_value=client)):
+                    task = asyncio.create_task(transport.upload([b"packet"], expected_resolution=(296, 128)))
+                    try:
+                        await asyncio.wait_for(started.wait(), timeout=0.5)
+                        task.cancel()
+                        await asyncio.wait({task}, timeout=0.5)
+                        self.assertTrue(task.cancelled(), "cancellation waited indefinitely for cleanup")
+                    finally:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                client.write_gatt_char.assert_awaited_once()
+                client.disconnect.assert_awaited_once()
+                self.assertIsNone(transport._client)
+
+    async def test_timed_out_upload_retries_the_whole_frame(self):
+        for keepalive in (0, None):
+            with self.subTest(keepalive=keepalive):
+                first, second = FakeClient(status_packet()), FakeClient(status_packet())
+                first.connect = second.connect = AsyncMock()
+
+                async def hang(*_args, **_kwargs):
+                    await asyncio.Event().wait()
+
+                first.write_gatt_char = AsyncMock(side_effect=hang)
+                transport = BleTransport(status_timeout=0.01, keepalive_seconds=keepalive)
+                transport._find_device = AsyncMock(return_value=object())
+                packets = [b"first", b"second"]
+                with self._fake_bleak(Mock(), Mock(side_effect=[first, second])), patch("codex_eink.ble.asyncio.sleep", new=AsyncMock()):
+                    result = await asyncio.wait_for(transport.upload(packets, expected_resolution=(296, 128)), timeout=0.5)
+                    await transport.close()
+                self.assertEqual(result.resolution, (296, 128))
+                self.assertEqual(second.writes, packets)
+                self.assertFalse(first.is_connected)
+                self.assertFalse(second.is_connected)
+
     async def test_disconnect_failure_does_not_mask_callback_validation_error(self):
         client = AsyncMock()
         client.disconnect.side_effect = BleakError("teardown failed")
@@ -233,6 +345,7 @@ class BleTests(unittest.IsolatedAsyncioTestCase):
             await transport.close()
 
         self.assertEqual(LeaseClient.instances[0].disconnect_count, 1)
+        self.assertEqual(transport.last_device_address, device.address)
 
     async def test_failed_or_cancelled_connect_cleans_up_partial_client(self):
         for error in (BleakError("connect failed"), asyncio.CancelledError()):

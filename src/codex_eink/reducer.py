@@ -24,7 +24,7 @@ def reduce_dashboard(
         if item.status not in {ProjectStatus.DONE, ProjectStatus.ERROR, ProjectStatus.STOPPED}:
             continue
         ttl = error_ttl if item.status == ProjectStatus.ERROR else completion_ttl
-        if now - item.updated_at > ttl or item.alert_id in seen:
+        if now - item.terminal_timestamp > ttl or item.alert_id in seen:
             continue
         seen.add(item.alert_id)
         alerts.append(item)

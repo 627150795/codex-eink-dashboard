@@ -1,4 +1,6 @@
 import asyncio
+from dataclasses import replace
+from datetime import datetime, timezone
 import json
 import tempfile
 import threading
@@ -17,6 +19,8 @@ from codex_eink.models import DashboardView, QuotaState, QuotaWindow
 
 
 class FakeTransport:
+    last_device_address = "test-device"
+
     def __init__(self):
         self.uploads = 0
         self.closed = False
@@ -40,6 +44,77 @@ class FakeTransport:
 
 
 class MonitorTests(unittest.TestCase):
+    def test_incomplete_tail_preserves_active_task_but_marks_snapshot_offline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'sessions').mkdir()
+            (root / '.codex-global-state.json').write_text('{}')
+            stamp = datetime.now(timezone.utc).isoformat()
+            rows = [
+                {'type': 'session_meta', 'payload': {'id': 'task'}, 'timestamp': stamp},
+                {'type': 'event_msg', 'payload': {'type': 'task_started'}, 'timestamp': stamp},
+            ]
+            path = root / 'sessions' / 'rollout-task.jsonl'
+            path.write_text('\n'.join(map(json.dumps, rows)))
+            config = AppConfig(codex_home=root, account_mode='api')
+            cache, state = service.SessionSnapshotCache(root / 'sessions'), service.RuntimeState()
+            before = service.collect_view(config, project_cache=cache, state=state)
+            self.assertEqual(before.global_status, 'RUN')
+            with path.open('a') as handle:
+                handle.write('\n')
+            with patch('codex_eink.sessions._bounded_rollout_rows', return_value=([rows[0]], False)) as read:
+                after = service.collect_view(config, project_cache=cache, state=state)
+                again = service.collect_view(config, project_cache=cache, state=state)
+                self.assertEqual(read.call_count, 1)
+            self.assertEqual(after.active_projects, before.active_projects)
+            self.assertFalse(after.tasks_fresh)
+            self.assertEqual(again.global_status, 'OFFLINE')
+
+    def test_unread_format_error_preserves_last_successful_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'sessions').mkdir()
+            path = root / '.codex-global-state.json'
+            payload = {'electron-persisted-atom-state': {'unread-thread-ids-by-host-v1': {'local': ['task']}}}
+            path.write_text(json.dumps(payload))
+            config, state = AppConfig(codex_home=root, account_mode='api'), service.RuntimeState()
+            service.collect_view(config, state=state)
+            success_at = state.unread_success_at
+            payload['electron-persisted-atom-state']['unread-thread-ids-by-host-v1']['local'] = {'task': True}
+            path.write_text(json.dumps(payload))
+            service.collect_view(config, state=state)
+            self.assertEqual(state.unread_ids, {'task'})
+            self.assertEqual(state.unread_success_at, success_at)
+            self.assertFalse(state.unread_read_ok)
+            path.write_text('{}')
+            service.collect_view(config, state=state)
+            self.assertEqual(state.unread_ids, set())
+
+    def test_frame_cache_is_bound_to_device_and_slot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = AppConfig(codex_home=root, resolution=(212, 104), device_address='test-device')
+            transport = FakeTransport()
+            cache = service.FrameCache(root / '.state.json')
+
+            async def refresh(current):
+                return await service._once(current, force=False, preview_path=root / 'preview.png', transport=transport, cache=cache)
+
+            async def run():
+                await refresh(config)
+                self.assertEqual((await refresh(config)).message, 'unchanged')
+                self.assertEqual(transport.uploads, 1)
+                transport.last_device_address = 'second-device'
+                second = replace(config, device_address='second-device')
+                await refresh(second)
+                await refresh(replace(second, image_index=1))
+                self.assertEqual(transport.uploads, 3)
+                self.assertEqual(cache.load()['target']['device_address'], 'second-device')
+                self.assertEqual(cache.load()['target']['image_index'], 1)
+
+            with patch.object(service, 'collect_view', return_value=DashboardView('IDLE')):
+                asyncio.run(run())
+
     def test_preview_failure_does_not_repeat_successful_upload(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

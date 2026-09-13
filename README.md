@@ -33,7 +33,9 @@
 - **更稳定的任务状态**：改进运行中任务、活动续接、计划步骤进度，以及完成、失败和未读提醒的识别，减少任务数量反复跳变。
 - **更省电的 BLE 更新**：画面内容不变时不扫描、不连接、不上传，电压小幅波动也不会反复触发整屏刷新，因此续航预计仍约三个月。
 
-当前版本：[Codex E-Ink Dashboard 2.0](https://github.com/627150795/codex-eink-dashboard/releases/tag/v2.0.0)
+当前源码版本：**2.0.1**。已发布的 2.0 版本见 [GitHub Release](https://github.com/627150795/codex-eink-dashboard/releases/tag/v2.0.0)。
+
+2.0.1 修复蓝牙异步操作超时、跨设备/槽位缓存、未读数据格式异常和大文件状态误判；阻塞式 `request_user_input` 现在显示 WAIT，收到对应答复后恢复。异步提问、普通文字提问和审批尚无统一可靠信号，不承诺识别为 WAIT。
 
 ## 屏幕怎么看
 
@@ -66,7 +68,7 @@ Copy-Item .\config.example.json .\config.json
 在 `config.json` 填写蓝牙地址，或留空让程序扫描 `SKD-CLOCK` 设备，然后运行：
 
 ```powershell
-.\start.ps1 preview --all --output previews  # 先看预览，不连接设备
+.\start.ps1 preview --resolution 212 104 --output previews/preview.png  # 先看预览，不连接设备
 .\start.ps1 probe                            # 检查设备
 .\start.ps1 run                              # 启动无线监控
 ```
@@ -77,11 +79,19 @@ Copy-Item .\config.example.json .\config.json
 .\install-task.ps1
 ```
 
+## 安装与运行版本
+
+安装使用 `requirements-windows.txt` 中已验证的运行依赖，并将程序安装为 `.venv` 中的固定副本；编辑源码后需重新安装并重启才会生效。`start.ps1` 默认读取同目录 `config.json`，可用 `--config` 显式覆盖。
+
+更新已运行的版本时，先停止 `Codex E-Ink Dashboard` 计划任务，再运行 `install.ps1` 和 `install-task.ps1`。`deployment.json` 记录安装版本、Git 提交及实际加载路径。开发测试使用 `PYTHONPATH=src`，正式后台使用安装副本。
+
+后台日志按 10 MiB 轮转，保留 5 份备份；`start.ps1 stats` 自动合并现存轮转历史。更早的记录会淘汰，需要长期留存时先复制日志。
+
 ## 主要特点
 
 - **无线更新**：电脑通过 Bluetooth 将画面发送到墨水屏；
 - **快速跟随变化**：任务开始、步骤变化、完成、失败或未读变化后，通常约 1 秒内触发刷新；墨水屏完成物理刷新通常还需要几秒；
-- **省电**：画面没有变化时不连接蓝牙，30/60 秒轮询只作为兜底；
+- **省电**：画面没有变化时不上传；明确绑定设备后可跳过扫描，自动发现模式每次启动先确认设备。`ble_always_connected` 会主动维持连接；30/60 秒轮询作为兜底；
 - **本地隐私**：Codex 内容只在本机读取，不上传完整 prompt 或回复；
 - **不改设备固件**：保留墨水屏原厂固件和协议。
 

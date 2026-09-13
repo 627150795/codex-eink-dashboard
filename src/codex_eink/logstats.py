@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -77,7 +78,7 @@ def _classify(line: str) -> tuple[str, str | None, int]:
     return "other", None, 0
 
 
-def parse_log_lines(lines: list[str]) -> dict[str, DayStats]:
+def parse_log_lines(lines: Iterable[str]) -> dict[str, DayStats]:
     days: dict[str, DayStats] = {}
     streak = 0
     current_day: str | None = None
@@ -142,17 +143,27 @@ def parse_log_lines(lines: list[str]) -> dict[str, DayStats]:
     return days
 
 
+def _log_lines(paths: Iterable[Path]) -> Iterable[str]:
+    for path in paths:
+        # Validate before yielding so a late decoding failure cannot count lines twice.
+        for encoding in ("utf-8-sig", "gbk", "cp1252"):
+            try:
+                with path.open(encoding=encoding) as lines:
+                    for _ in lines:
+                        pass
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            encoding = "utf-8"
+        with path.open(encoding=encoding, errors="replace") as lines:
+            yield from lines
+
+
 def load_log(path: str | Path) -> dict[str, DayStats]:
-    raw = Path(path).read_bytes()
-    for encoding in ("utf-8-sig", "utf-8", "gbk", "cp1252"):
-        try:
-            text = raw.decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        text = raw.decode("utf-8", errors="replace")
-    return parse_log_lines(text.splitlines())
+    path = Path(path)
+    backups = [Path(f"{path}.{index}") for index in range(5, 0, -1)]
+    return parse_log_lines(_log_lines([p for p in backups if p.is_file()] + [path]))
 
 
 def filter_days(

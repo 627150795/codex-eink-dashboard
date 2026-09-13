@@ -1,5 +1,11 @@
 from pathlib import Path
+import json
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
+import venv
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +44,24 @@ class WindowsTaskScriptTests(unittest.TestCase):
         self.assertIn("launch-hidden.vbs", self.installer)
         self.assertIn("shell.Run(command, 0, True)", self.launcher)
         self.assertIn("WScript.Quit exitCode", self.launcher)
+
+    @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell.exe'), 'Windows PowerShell required')
+    def test_manual_start_loads_local_config_and_allows_explicit_override(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            venv.EnvBuilder(with_pip=False).create(root / '.venv')
+            shutil.copyfile(PROJECT_ROOT / 'start.ps1', root / 'start.ps1')
+            (root / 'config.json').write_text('{}')
+            (root / 'codex_eink.py').write_text(
+                "import argparse,json\np=argparse.ArgumentParser()\np.add_argument('--config')\np.add_argument('command')\nprint(json.dumps(vars(p.parse_args())))\n"
+            )
+            for options, expected in [([], str(root / 'config.json')), (['--config', 'custom.json'], 'custom.json')]:
+                result = subprocess.run(
+                    ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(root / 'start.ps1'), *options, 'preview'],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['config'], expected)
 
 
 if __name__ == "__main__":

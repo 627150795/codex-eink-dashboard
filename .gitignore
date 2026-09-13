@@ -5,3 +5,7 @@ logs/
 previews/.state.json
 config.json
 previews/
+build/
+dist/
+*.egg-info/
+deployment.json

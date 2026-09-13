@@ -56,7 +56,9 @@ class BleTransport:
     ):
         self.name_prefix = name_prefix
         self.address = address
+        self.last_device_address: str | None = None
         self.scan_timeout = scan_timeout
+        # ponytail: one tunable GATT deadline; native blocking calls need external supervision.
         self.status_timeout = status_timeout
         self.keepalive_seconds = None if keepalive_seconds is None else max(0.0, float(keepalive_seconds))
         self._client = None
@@ -87,7 +89,7 @@ class BleTransport:
         if client is None:
             return
         try:
-            await client.disconnect()
+            await asyncio.wait_for(client.disconnect(), timeout=self.status_timeout)
         except Exception:
             pass
 
@@ -123,12 +125,12 @@ class BleTransport:
                 except Exception as exc:
                     future.set_exception(exc)
 
-        await client.start_notify(NOTIFY_UUID, callback)
+        await asyncio.wait_for(client.start_notify(NOTIFY_UUID, callback), timeout=self.status_timeout)
         try:
             return await asyncio.wait_for(future, timeout=self.status_timeout)
         finally:
             try:
-                await client.stop_notify(NOTIFY_UUID)
+                await asyncio.wait_for(client.stop_notify(NOTIFY_UUID), timeout=self.status_timeout)
             except Exception:
                 pass
 
@@ -144,7 +146,7 @@ class BleTransport:
         for packet in packets:
             if len(packet) > 129:
                 raise ValueError("protocol packet exceeds 129 bytes")
-            await client.write_gatt_char(WRITE_UUID, bytes(packet), response=True)
+            await asyncio.wait_for(client.write_gatt_char(WRITE_UUID, bytes(packet), response=True), timeout=self.status_timeout)
 
     async def upload_with_client(self, client, packets: Iterable[bytes], *, expected_resolution: tuple[int, int]) -> DeviceStatus:
         status = await self.read_status(client)
@@ -166,6 +168,7 @@ class BleTransport:
                 timeout=self.scan_timeout,
             )
         if device is not None:
+            self.last_device_address = device.address
             return device
         target = self.address or f"name prefix {self.name_prefix!r}"
         raise TimeoutError(f"e-ink device not found ({target}); wait for its advertising window or press its button")
@@ -189,7 +192,7 @@ class BleTransport:
                         return await callback(client)
                     finally:
                         try:
-                            await client.disconnect()
+                            await asyncio.wait_for(client.disconnect(), timeout=self.status_timeout)
                         except Exception:
                             # Teardown must not repeat an upload or mask its error.
                             pass

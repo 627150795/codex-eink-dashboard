@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import __version__
 from .models import QuotaState, QuotaWindow
 
 
@@ -118,7 +119,7 @@ def read_live_quota(timeout: float = 10.0, executable: str | None = None, *, can
         raise TimeoutError("Codex app-server request timed out")
 
     try:
-        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "codex-eink", "version": "0.1.0"}, "capabilities": {"experimentalApi": True, "requestAttestation": False}}})
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "codex-eink", "version": __version__}, "capabilities": {"experimentalApi": True, "requestAttestation": False}}})
         while time.monotonic() < deadline:
             message = receive()
             if message.get("id") == 1:

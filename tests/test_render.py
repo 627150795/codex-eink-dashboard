@@ -29,7 +29,6 @@ class RenderTests(unittest.TestCase):
             ),
             synced_at=100,
             fresh=True,
-            battery_voltage=3.47,
         )
 
     def test_all_profiles_are_exact_and_binary(self):
@@ -49,14 +48,11 @@ class RenderTests(unittest.TestCase):
         render_dashboard(view, (212, 104))
         self.assertEqual(view.active_projects, before)
 
-    def test_portrait_uses_weekly_date_but_not_battery_or_time_of_day(self):
+    def test_portrait_uses_weekly_date_but_not_time_of_day(self):
         view = self.sample_view()
         portrait = render_dashboard(view, (212, 104), orientation="portrait_cw")
         self.assertEqual(portrait.size, (212, 104))
         self.assertTrue(set(portrait.convert("L").tobytes()).issubset({0, 255}))
-
-        changed_voltage = render_dashboard(replace(view, battery_voltage=3.9), (212, 104), orientation="portrait_cw")
-        self.assertEqual(portrait.tobytes(), changed_voltage.tobytes())
 
         changed_short_window = replace(
             view,

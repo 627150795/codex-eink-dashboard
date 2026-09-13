@@ -18,6 +18,8 @@ _SPACE = re.compile(r"\s+")
 _PLAN_STATUS = re.compile(r"(?:[\"']status[\"']|status)\s*:\s*[\"'](completed|in_progress|pending)[\"']")
 _MAX_TEXT_SCAN_CHARS = 4096
 _MAX_TITLE_SCAN_CHARS = 1024
+# ponytail: bounded candidate parsing; report incomplete if this cannot fill the user-task limit.
+_MAX_ROLLOUT_SCAN_FILES = 2400
 
 
 def _epoch(value: str | None, fallback: float = 0.0) -> float:
@@ -61,10 +63,12 @@ def load_session_titles(path: str | Path) -> dict[str, str]:
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(row, dict):
+            continue
         session_id = row.get("id")
         title = _clean_text(row.get("thread_name"))
         updated = str(row.get("updated_at") or "")
-        if session_id and title and updated >= latest.get(session_id, ("", ""))[0]:
+        if isinstance(session_id, str) and session_id and title and updated >= latest.get(session_id, ("", ""))[0]:
             latest[session_id] = (updated, title)
     return {session_id: value[1] for session_id, value in latest.items()}
 
@@ -200,24 +204,26 @@ class TitleSnapshotCache:
 def load_unread_thread_ids(path: str | Path, *, strict: bool = False) -> set[str]:
     try:
         payload = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(payload, dict):
+            raise ValueError("Unread state must be a JSON object")
+        state = payload.get("electron-persisted-atom-state", {})
+        if not isinstance(state, dict):
+            raise ValueError("Persisted atom state must be an object")
+        if "unread-thread-ids-by-host-v1" not in state and any(
+            key.startswith("unread-thread-ids-by-host-") for key in state
+        ):
+            raise ValueError("Unsupported unread state version")
+        hosts = state.get("unread-thread-ids-by-host-v1", {})
+        if not isinstance(hosts, dict):
+            raise ValueError("Unread host state must be an object")
+        local = hosts.get("local", [])
+        if not isinstance(local, list) or any(not isinstance(item, str) for item in local):
+            raise ValueError("Local unread state must be a list of thread IDs")
+        return set(local)
+    except (OSError, ValueError):
         if strict:
             raise
         return set()
-    if not isinstance(payload, dict):
-        if strict:
-            raise ValueError("Unread state must be a JSON object")
-        return set()
-    state = payload.get("electron-persisted-atom-state")
-    if not isinstance(state, dict):
-        return set()
-    hosts = state.get("unread-thread-ids-by-host-v1")
-    if not isinstance(hosts, dict):
-        return set()
-    local = hosts.get("local")
-    if not isinstance(local, list):
-        return set()
-    return {item for item in local if isinstance(item, str)}
 
 
 def load_recent_thread_activity(
@@ -280,6 +286,7 @@ def reconcile_live_activity(
                     summary="",
                     terminal_id="",
                     terminal_source="",
+                    terminal_at=None,
                 )
             )
         elif (
@@ -293,12 +300,29 @@ def reconcile_live_activity(
     return output
 
 
-def _bounded_rollout_rows(path: Path, chunk_size: int = 1024 * 1024, max_tail_bytes: int = 64 * 1024 * 1024, *, strict: bool = False) -> list[dict]:
+def _is_subagent(meta: dict) -> bool:
+    source = meta.get("source")
+    return str(meta.get("thread_source", "")).casefold() in {"subagent", "sub_agent"} or (
+        isinstance(source, dict) and "subagent" in source
+    )
+
+
+def _bounded_rollout_rows(path: Path, chunk_size: int = 1024 * 1024, max_tail_bytes: int = 64 * 1024 * 1024, *, strict: bool = False) -> tuple[list[dict], bool]:
     """Read session metadata plus enough tail to contain the newest task start."""
     try:
         size = path.stat().st_size
         with path.open("rb") as handle:
             head = handle.readline(512 * 1024)
+            try:
+                metadata = json.loads(head)
+            except (ValueError, UnicodeError):
+                metadata = None
+            if (
+                isinstance(metadata, dict) and metadata.get("type") == "session_meta"
+                and isinstance(metadata.get("payload"), dict) and _is_subagent(metadata["payload"])
+            ):
+                return [metadata], True
+            position = 0
             if size <= chunk_size * 2:
                 handle.seek(0)
                 data = handle.read()
@@ -306,7 +330,7 @@ def _bounded_rollout_rows(path: Path, chunk_size: int = 1024 * 1024, max_tail_by
                 collected = b""
                 position = size
                 while position > 0 and len(collected) < max_tail_bytes:
-                    take = min(chunk_size, position)
+                    take = min(chunk_size, position, max_tail_bytes - len(collected))
                     position -= take
                     handle.seek(position)
                     collected = handle.read(take) + collected
@@ -318,7 +342,7 @@ def _bounded_rollout_rows(path: Path, chunk_size: int = 1024 * 1024, max_tail_by
     except OSError:
         if strict:
             raise
-        return []
+        return [], False
     rows = []
     for raw_line in data.decode("utf-8", errors="replace").splitlines():
         try:
@@ -328,7 +352,10 @@ def _bounded_rollout_rows(path: Path, chunk_size: int = 1024 * 1024, max_tail_by
         if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
             continue
         rows.append(row)
-    return rows
+    complete = position == 0 or any(
+        row.get("type") == "event_msg" and row["payload"].get("type") == "task_started" for row in rows
+    )
+    return rows, complete
 
 
 def _display_title(title: str) -> str:
@@ -351,7 +378,7 @@ def _plan_progress(payload: dict, turn_id: str) -> tuple[int, int] | None:
 
 
 def _progress_from_plan(plan: list[dict]) -> tuple[int, int] | None:
-    if not plan:
+    if not plan or any(not isinstance(item, dict) for item in plan):
         return None
     current = next((index + 1 for index, item in enumerate(plan) if item.get("status") == "in_progress"), None)
     if current is None:
@@ -402,14 +429,14 @@ def _custom_plan_progress(payload: dict, turn_id: str) -> tuple[int, int] | None
 
 def parse_rollout(path: str | Path, titles: dict[str, str], *, strict: bool = False) -> ProjectState | None:
     path = Path(path)
-    rows = _bounded_rollout_rows(path, strict=strict)
+    rows, complete = _bounded_rollout_rows(path, strict=strict)
     if not rows:
         if strict:
             raise ValueError(f"No readable rollout records: {path}")
         return None
 
     meta = next((row.get("payload", {}) for row in rows if row.get("type") == "session_meta"), {})
-    if str(meta.get("thread_source", "user")).lower() in {"subagent", "sub_agent"}:
+    if _is_subagent(meta):
         return None
     session_id = str(meta.get("id") or meta.get("session_id") or "")
     if not session_id:
@@ -430,11 +457,21 @@ def parse_rollout(path: str | Path, titles: dict[str, str], *, strict: bool = Fa
     terminal_is_provisional = False
     progress_current: int | None = None
     progress_total: int | None = None
+    pending_input: set[str] = set()
     for index, row in enumerate(rows):
         if index <= last_start:
             continue
         payload = row.get("payload") or {}
         payload_type = str(payload.get("type") or "")
+        metadata = payload.get("internal_chat_message_metadata_passthrough")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        if turn_id and metadata.get("turn_id") and metadata["turn_id"] != turn_id:
+            continue
+        if row.get("type") == "response_item":
+            if payload_type == "function_call" and payload.get("name") == "request_user_input" and payload.get("call_id"):
+                pending_input.add(str(payload["call_id"]))
+            elif payload_type == "function_call_output":
+                pending_input.discard(str(payload.get("call_id") or ""))
         if row.get("type") == "response_item" and payload_type == "function_call" and payload.get("name") == "update_plan":
             if terminal_is_provisional:
                 terminal = None
@@ -450,7 +487,6 @@ def parse_rollout(path: str | Path, titles: dict[str, str], *, strict: bool = Fa
             if progress is not None:
                 progress_current, progress_total = progress
         elif row.get("type") == "response_item" and payload_type == "message" and payload.get("role") == "assistant" and payload.get("phase") == "final_answer":
-            metadata = payload.get("internal_chat_message_metadata_passthrough") or {}
             terminal_turn = str(metadata.get("turn_id") or turn_id)
             terminal = (index, ProjectStatus.DONE, terminal_turn, _summary_text(payload.get("content")), "final_answer")
             terminal_is_provisional = True
@@ -477,7 +513,12 @@ def parse_rollout(path: str | Path, titles: dict[str, str], *, strict: bool = Fa
             terminal = None
             terminal_is_provisional = False
 
-    if last_start < 0:
+    if not complete:
+        status = ProjectStatus.UNKNOWN
+        terminal = None
+    elif pending_input and terminal is None:
+        status = ProjectStatus.WAITING
+    elif last_start < 0:
         status = terminal[1] if terminal else ProjectStatus.IDLE
     else:
         status = terminal[1] if terminal else ProjectStatus.ACTIVE
@@ -496,6 +537,8 @@ def parse_rollout(path: str | Path, titles: dict[str, str], *, strict: bool = Fa
         turn_id=turn_id,
         terminal_id=terminal_id,
         terminal_source=terminal_source,
+        terminal_at=_epoch(rows[terminal[0]].get("timestamp"), updated_at) if terminal else None,
+        waiting_reason="user_input" if status == ProjectStatus.WAITING else "",
         progress_current=progress_current,
         progress_total=progress_total,
     )
@@ -521,19 +564,14 @@ def discover_rollouts(root: str | Path, max_files: int = 120, *, strict: bool = 
 
 
 def collect_projects(root: str | Path, titles: dict[str, str], max_files: int = 120) -> list[ProjectState]:
-    projects = []
-    for path in discover_rollouts(root, max_files=max_files):
-        project = parse_rollout(path, titles)
-        if project is not None:
-            projects.append(project)
-    projects.sort(key=lambda item: item.updated_at, reverse=True)
-    return projects
+    return SessionSnapshotCache(root, max_files=max_files).collect(titles)
 
 
 @dataclasses.dataclass(frozen=True)
 class _RolloutCacheEntry:
     fingerprint: tuple[int, int]
-    project: ProjectState | None
+    project: ProjectState
+    complete: bool = True
 
 
 class SessionSnapshotCache:
@@ -556,6 +594,11 @@ class SessionSnapshotCache:
         self._last_reconcile_at = 0.0
         self.last_success_at: float | None = None
         self.read_ok = False
+        self.scan_complete = True
+
+    @property
+    def snapshot_complete(self) -> bool:
+        return self.scan_complete and all(entry.complete for entry in self._entries.values())
 
     @staticmethod
     def _key(path: str | Path) -> str:
@@ -573,17 +616,26 @@ class SessionSnapshotCache:
         force_reconcile: bool = False,
     ) -> list[ProjectState]:
         now = self._clock()
+        changed_paths = tuple(changed_paths) if changed_paths is not None else None
+        scan_limit = max(self.max_files, _MAX_ROLLOUT_SCAN_FILES)
         reconcile_due = self._initialized and now - self._last_reconcile_at >= self.reconcile_seconds
-        full_reconcile = not self._initialized or force_reconcile or changed_paths is None or reconcile_due
+        full_reconcile = (
+            not self._initialized or force_reconcile or changed_paths is None or reconcile_due
+            or len(changed_paths) + len(self._entries) > scan_limit
+        )
 
-        self.read_ok = True
+        self.read_ok = full_reconcile or self.scan_complete
+        scan_limited = False
         try:
             with os.scandir(self.root) as directory:
                 next(directory, None)
             if full_reconcile:
-                targets = discover_rollouts(self.root, max_files=self.max_files, strict=True)
+                targets = discover_rollouts(self.root, max_files=scan_limit + 1, strict=True)
+                scan_limited = len(targets) > scan_limit
+                targets = targets[:scan_limit]
                 live_keys = {self._key(path) for path in targets}
-                self._entries = {key: entry for key, entry in self._entries.items() if key in live_keys}
+                if not scan_limited:
+                    self._entries = {key: entry for key, entry in self._entries.items() if key in live_keys}
                 self._initialized = True
                 self._last_reconcile_at = now
             else:
@@ -595,7 +647,10 @@ class SessionSnapshotCache:
             self.read_ok = False
             targets = []
 
+        main_count = 0
         for path in targets:
+            if full_reconcile and main_count >= self.max_files:
+                break
             key = self._key(path)
             try:
                 stat = path.stat()
@@ -608,13 +663,29 @@ class SessionSnapshotCache:
                 continue
             cached = self._entries.get(key)
             if cached is not None and cached.fingerprint == fingerprint:
+                self.read_ok = self.read_ok and cached.complete
+                main_count += 1
                 continue
             try:
                 project = parse_rollout(path, titles, strict=True)
             except (OSError, ValueError):
                 self.read_ok = False
+                main_count += cached is not None
                 continue
-            self._entries[key] = _RolloutCacheEntry(fingerprint, project)
+            if project is None:
+                self._entries.pop(key, None)
+                continue
+            complete = project.status != ProjectStatus.UNKNOWN
+            if not complete:
+                self.read_ok = False
+                if cached is not None:
+                    project = cached.project
+            self._entries[key] = _RolloutCacheEntry(fingerprint, project, complete)
+            main_count += 1
+
+        if full_reconcile:
+            self.scan_complete = not scan_limited or main_count >= self.max_files
+            self.read_ok = self.read_ok and self.scan_complete
 
         if self.read_ok:
             self.last_success_at = time.time()
@@ -630,8 +701,6 @@ class SessionSnapshotCache:
         projects = []
         for entry in self._entries.values():
             project = entry.project
-            if project is None:
-                continue
             current_title = _display_title(titles.get(project.session_id, ""))
             if project.title != current_title:
                 project = dataclasses.replace(project, title=current_title)

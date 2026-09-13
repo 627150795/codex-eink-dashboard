@@ -14,6 +14,7 @@ class ProjectStatus(str, Enum):
     ERROR = "error"
     STOPPED = "stopped"
     IDLE = "idle"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,11 @@ class ProjectState:
     progress_current: int | None = None
     progress_total: int | None = None
     unread: bool = False
+    terminal_at: float | None = None
+
+    @property
+    def terminal_timestamp(self) -> float:
+        return self.updated_at if self.terminal_at is None else self.terminal_at
 
     @property
     def alert_id(self) -> str:
@@ -82,4 +88,3 @@ class DashboardView:
     tasks_fresh: bool = True
     quota_fresh: bool = True
     quota_synced_at: float = 0.0
-    battery_voltage: float | None = None

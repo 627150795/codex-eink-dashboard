@@ -31,7 +31,9 @@ Based on the author's purchase experience, similar devices on Pinduoduo can cost
 - **More stable task state**: running activity, activity continuation, plan-step progress, completion, failure, and unread reminders are recognized more reliably, reducing task-count oscillation.
 - **Lower-power BLE updates**: unchanged content skips scanning, connecting, and uploading, while small voltage fluctuations no longer trigger repeated full-screen updates, so battery life is expected to remain around three months.
 
-Current release: [Codex E-Ink Dashboard 2.0](https://github.com/627150795/codex-eink-dashboard/releases/tag/v2.0.0)
+Current source version: **2.0.1**. The published 2.0 release is available on [GitHub](https://github.com/627150795/codex-eink-dashboard/releases/tag/v2.0.0).
+
+2.0.1 adds bounded asynchronous BLE operations, device/slot-bound frame caching, strict unread-state validation, and explicit incomplete-snapshot handling. WAIT now recognizes a blocking `request_user_input` call until its matching response. Async questions, ordinary text questions, and approvals are not inferred as WAIT without a reliable signal.
 
 ## How to read the screen
 
@@ -64,7 +66,7 @@ Copy-Item .\config.example.json .\config.json
 Fill in the Bluetooth address in `config.json`, or leave it empty to scan for an `SKD-CLOCK` device:
 
 ```powershell
-.\start.ps1 preview --all --output previews  # preview without Bluetooth
+.\start.ps1 preview --resolution 212 104 --output previews/preview.png  # preview without Bluetooth
 .\start.ps1 probe                            # check the device
 .\start.ps1 run                              # start the wireless monitor
 ```
@@ -75,11 +77,19 @@ Install automatic startup if needed:
 .\install-task.ps1
 ```
 
+## Installed version
+
+`install.ps1` installs the verified versions in `requirements-windows.txt` and a fixed package copy into `.venv`. Reinstall and restart to apply source changes. `start.ps1` loads the local `config.json` unless an explicit `--config` overrides it.
+
+Before upgrading a running deployment, stop the `Codex E-Ink Dashboard` scheduled task, then run `install.ps1` and `install-task.ps1`. `deployment.json` records the installed version, Git commit, and import path. Use `PYTHONPATH=src` for source tests; the background task uses the installed copy.
+
+Logs rotate at 10 MiB with five backups. `start.ps1 stats` includes retained backups; copy logs separately if older history must be preserved.
+
 ## Key features
 
 - **Wireless updates**: the computer sends frames to the display over Bluetooth;
 - **Fast state following**: task start, plan changes, completion, failure, and unread changes normally trigger a refresh after about one second; the panel usually needs a few more seconds to finish the physical refresh;
-- **Low power**: unchanged frames do not open a Bluetooth connection, while 30/60-second polling remains only as a fallback;
+- **Low power**: unchanged frames skip uploading. A bound device can skip scanning; automatic discovery verifies the device once per process start. `ble_always_connected` actively maintains its connection. Polling remains a fallback;
 - **Local privacy**: Codex data is read locally; full prompts and replies are not uploaded;
 - **No firmware changes**: the display keeps its original firmware and protocol.
 
