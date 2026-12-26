@@ -69,12 +69,15 @@ def find_codex_executable() -> str:
     explicit = os.environ.get("CODEX_CLI")
     if explicit and Path(explicit).exists():
         return explicit
+    # A PATH wrapper may use a different account from Codex Desktop.
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        desktop = Path(local) / "OpenAI" / "Codex" / "bin" / "codex.exe"
+        if desktop.is_file():
+            return str(desktop)
     located = shutil.which("codex") or shutil.which("codex.exe")
     if located:
         return located
-    candidate = Path(os.environ.get("LOCALAPPDATA", "")) / "OpenAI" / "Codex" / "bin" / "codex.exe"
-    if candidate.exists():
-        return str(candidate)
     raise FileNotFoundError("Codex CLI was not found")
 
 

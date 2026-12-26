@@ -1,4 +1,5 @@
 import io
+import os
 import tempfile
 import threading
 import tracemalloc
@@ -6,10 +7,32 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from codex_eink.quota import parse_rate_limits, quota_from_rate_limit_error, read_live_quota, read_quota_fallback
+from codex_eink.quota import (
+    find_codex_executable,
+    parse_rate_limits,
+    quota_from_rate_limit_error,
+    read_live_quota,
+    read_quota_fallback,
+)
 
 
 class QuotaTests(unittest.TestCase):
+    def test_cli_precedence_is_override_then_desktop_then_path(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict(os.environ, {"LOCALAPPDATA": folder, "CODEX_CLI": ""}),
+            patch("codex_eink.quota.shutil.which", return_value="other-cli"),
+        ):
+            self.assertEqual(find_codex_executable(), "other-cli")
+            desktop = Path(folder) / "OpenAI" / "Codex" / "bin" / "codex.exe"
+            desktop.parent.mkdir(parents=True)
+            desktop.touch()
+            self.assertEqual(find_codex_executable(), str(desktop))
+            override = Path(folder) / "custom.exe"
+            override.touch()
+            os.environ["CODEX_CLI"] = str(override)
+            self.assertEqual(find_codex_executable(), str(override))
+
     def test_cancelled_query_terminates_process_and_closes_pipes(self):
         cancelled = threading.Event()
         process = Mock(stdin=io.StringIO(), stdout=io.StringIO(""))
