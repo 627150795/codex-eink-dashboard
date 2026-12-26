@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 from . import __version__
@@ -44,7 +45,8 @@ def parse_rate_limits(payload: object) -> QuotaState:
         bucket = payload.get("rateLimits") if isinstance(payload.get("rateLimits"), dict) else payload
     credits = bucket.get("credits")
     if isinstance(credits, dict):
-        credits = _number(credits.get("balance") or credits.get("remaining"))
+        balance = credits.get("balance")
+        credits = credits.get("remaining") if balance is None else balance
     return QuotaState(
         primary=_window(bucket.get("primary")),
         secondary=_window(bucket.get("secondary")),
@@ -153,19 +155,38 @@ def read_live_quota(timeout: float = 10.0, executable: str | None = None, *, can
             process.stdout.close()
 
 
+def _reverse_lines(path: Path) -> Iterator[bytes]:
+    """Read newest records first, joining split UTF-8 lines before decoding."""
+    try:
+        with path.open("rb") as handle:
+            position = handle.seek(0, os.SEEK_END)
+            fragments = []
+            while position:
+                size = min(position, 64 * 1024)
+                position -= size
+                handle.seek(position)
+                lines = handle.read(size).split(b"\n")
+                fragments.append(lines.pop())
+                if lines:
+                    yield b"".join(reversed(fragments))
+                    fragments = [lines[0]]
+                    yield from reversed(lines[1:])
+            yield b"".join(reversed(fragments))
+    except OSError:
+        return
+
+
 def read_quota_fallback(session_root: str | Path, max_files: int = 40) -> QuotaState:
     root = Path(session_root)
     if not root.exists():
         return QuotaState()
     files = sorted(root.rglob("rollout-*.jsonl"), key=lambda item: item.stat().st_mtime, reverse=True)[:max_files]
     for path in files:
-        try:
-            lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-        except OSError:
-            continue
-        for line in reversed(lines):
+        for line in _reverse_lines(path):
+            if not line:
+                continue
             try:
-                row = json.loads(line)
+                row = json.loads(line.decode("utf-8-sig", errors="replace"))
             except json.JSONDecodeError:
                 continue
             if not isinstance(row, dict):

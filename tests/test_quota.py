@@ -1,9 +1,12 @@
 import io
+import tempfile
 import threading
+import tracemalloc
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
-from codex_eink.quota import parse_rate_limits, quota_from_rate_limit_error, read_live_quota
+from codex_eink.quota import parse_rate_limits, quota_from_rate_limit_error, read_live_quota, read_quota_fallback
 
 
 class QuotaTests(unittest.TestCase):
@@ -37,6 +40,43 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(quota.primary.remaining_percent, 80)
         self.assertEqual(quota.secondary.remaining_percent, 70)
         self.assertEqual(quota.plan_type, "plus")
+
+    def test_zero_balance_takes_precedence_over_remaining(self):
+        for credits, expected in [
+            ({"balance": 0}, 0),
+            ({"balance": 0, "remaining": 7}, 0),
+            ({"balance": None, "remaining": 7}, 7),
+            ({"remaining": 0}, 0),
+            ({}, None),
+        ]:
+            with self.subTest(credits=credits):
+                self.assertEqual(parse_rate_limits({"credits": credits}).credits, expected)
+
+    def test_fallback_reads_newest_complete_record_across_chunks(self):
+        event = b'{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":25}}}}'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rollout-test.jsonl"
+            path.write_bytes(event.replace(b"25", b"10") + b"\r\n" + event + b"\r\n" + b" " * 65500 + b'{"type":')
+            self.assertEqual(read_quota_fallback(folder).primary.used_percent, 25)
+            path.write_bytes(b"\xef\xbb\xbf" + event)
+            self.assertEqual(read_quota_fallback(folder).primary.used_percent, 25)
+            path.write_bytes(b'{}\n{"type":')
+            self.assertIsNone(read_quota_fallback(folder).primary)
+
+    def test_fallback_does_not_load_whole_rollout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rollout-large.jsonl"
+            with path.open("wb") as handle:
+                handle.write(b'{"text":"' + b"x" * (4 * 1024 * 1024) + b'"}\n')
+                handle.write(b'{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":0}}}}\n')
+            tracemalloc.start()
+            try:
+                quota = read_quota_fallback(folder)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(quota.primary.used_percent, 0)
+            self.assertLess(peak, 1024 * 1024)
 
     def test_missing_values_stay_unknown(self):
         quota = parse_rate_limits({})
